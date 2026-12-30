@@ -1,0 +1,272 @@
+/// Conformance tests for Liquid variables, truthiness, operators, right-to-left precedence,
+/// control flow (`if`/`unless`/`case`), loops (`for`/`forloop`/`tablerow`), `cycle`, `assign`,
+/// `capture`, `increment`/`decrement`, `echo`, `ifchanged`, `raw`, `comment`, `#`, and `{% liquid %}`.
+namespace liquid
+
+priv fn must_render(src: str, globals: Object) -> str needs { std.r#test.Asserts } {
+    render(src, globals) catch {
+        e => {
+            std.r#test.fail_msg("render failed: ${std.text.show(e)}")
+            ""
+        }
+    }
+}
+
+priv fn must_render_json(src: str, json: str) -> str needs { std.r#test.Asserts } {
+    render_json(src, json) catch {
+        e => {
+            std.r#test.fail_msg("render_json failed: ${std.text.show(e)}")
+            ""
+        }
+    }
+}
+
+test "plain text passthrough and basic variables" {
+    let empty_obj: Object = Object.new()
+    assert must_render("", empty_obj) == ""
+    assert must_render("hello world", empty_obj) == "hello world"
+    assert must_render("<blah> |,.:", empty_obj) == "<blah> |,.:"
+    assert must_render("{{ nil }}", empty_obj) == ""
+    assert must_render("{{ false }}", empty_obj) == "false"
+    assert must_render("{{ true }}", empty_obj) == "true"
+    assert must_render("{{ 42 }}", empty_obj) == "42"
+    assert must_render("{{ -17 }}", empty_obj) == "-17"
+    assert must_render("{{ 3.14 }}", empty_obj) == "3.14"
+    assert must_render("{{ 'hi' }}", empty_obj) == "hi"
+    assert must_render("{{ \"hello\" }}", empty_obj) == "hello"
+    assert must_render("{{ }}", empty_obj) == ""
+    assert must_render_json("  {{ test }}  ", "{\"test\": \"worked\"}") == "  worked  "
+    assert must_render_json("{{\ntest\n}}", "{\"test\": \"worked\"}") == "worked"
+    assert must_render_json("{{ test.test }}", "{\"test\": {\"test\": \"worked\"}}") == "worked"
+}
+
+test "paths: nested fields, negative indices, dynamic indices, first/last/size" {
+    let data: str = "{\"items\": [\"a\", \"b\", \"c\", \"d\"], \"idx\": 2, \"obj\": {\"a:b c\": {\"paged\": \"1\"}, \"x\": 10, \"y\": 20}, \"word\": \"hello\"}"
+    assert must_render_json("{{ items[0] }}-{{ items[-1] }}-{{ items[-2] }}-{{ items[99] }}", data) == "a-d-c-"
+    assert must_render_json("{{ items[idx] }}", data) == "c"
+    assert must_render_json("{{ items.first }}/{{ items.last }}/{{ items.size }}", data) == "a/d/4"
+    assert must_render_json("{{ obj[\"a:b c\"].paged }}", data) == "1"
+    assert must_render_json("{{ obj.size }}-{{ word.size }}", data) == "3-5"
+    assert must_render_json("{% assign var2 = obj[\"a:b c\"].paged %}var2: {{ var2 }}", data) == "var2: 1"
+}
+
+test "Liquid truthiness spec: 0, 0.0, empty string, empty array, empty object are ALL truthy" {
+    let empty_obj: Object = Object.new()
+    assert must_render("{% if 0 %}T{% else %}F{% endif %}", empty_obj) == "T"
+    assert must_render("{% if 0.0 %}T{% else %}F{% endif %}", empty_obj) == "T"
+    assert must_render("{% if '' %}T{% else %}F{% endif %}", empty_obj) == "T"
+    assert must_render("{% if \"\" %}T{% else %}F{% endif %}", empty_obj) == "T"
+    assert must_render("{% if true %}T{% else %}F{% endif %}", empty_obj) == "T"
+    assert must_render("{% if false %}T{% else %}F{% endif %}", empty_obj) == "F"
+    assert must_render("{% if nil %}T{% else %}F{% endif %}", empty_obj) == "F"
+    assert must_render("{% if null %}T{% else %}F{% endif %}", empty_obj) == "F"
+    assert must_render("{% if empty %}T{% else %}F{% endif %}", empty_obj) == "F"
+    assert must_render("{% if blank %}T{% else %}F{% endif %}", empty_obj) == "F"
+    assert must_render_json("{% if a %}T{% else %}F{% endif %}", "{\"a\": []}") == "T"
+    assert must_render_json("{% if a %}T{% else %}F{% endif %}", "{\"a\": {}}") == "T"
+    assert must_render_json("{% if a %}T{% else %}F{% endif %}", "{\"a\": 0}") == "T"
+    assert must_render_json("{% if a %}T{% else %}F{% endif %}", "{\"a\": \"\"}") == "T"
+    assert must_render_json("{% if a %}T{% else %}F{% endif %}", "{\"a\": false}") == "F"
+    assert must_render_json("{% if a %}T{% else %}F{% endif %}", "{\"a\": null}") == "F"
+    assert must_render_json("{% if foo.bar %}NO{% else %}YES{% endif %}", "{\"foo\": {}}") == "YES"
+    assert must_render_json("{% if foo.bar %}NO{% else %}YES{% endif %}", "{\"foo\": true}") == "YES"
+}
+
+test "empty and blank literals and nil comparisons" {
+    let empty_obj: Object = Object.new()
+    assert must_render("{% if '' == empty %}Y{% endif %}", empty_obj) == "Y"
+    assert must_render("{% if '   ' == empty %}Y{% else %}N{% endif %}", empty_obj) == "N"
+    assert must_render("{% if '   ' == blank %}Y{% else %}N{% endif %}", empty_obj) == "Y"
+    assert must_render("{% if false == blank %}Y{% else %}N{% endif %}", empty_obj) == "Y"
+    assert must_render("{% if false == empty %}Y{% else %}N{% endif %}", empty_obj) == "N"
+    assert must_render_json("{% if arr == empty %}Y{% else %}N{% endif %}", "{\"arr\": []}") == "Y"
+    assert must_render_json("{% if arr == empty %}Y{% else %}N{% endif %}", "{\"arr\": [1]}") == "N"
+    assert must_render_json("{% if obj == empty %}Y{% else %}N{% endif %}", "{\"obj\": {}}") == "Y"
+    assert must_render("{% assign foo = blank %}{{ foo }}", empty_obj) == ""
+    assert must_render("{% assign foo = empty %}{{ foo }}", empty_obj) == ""
+    // Nil ordering comparisons are always false
+    assert must_render("{% if null < 10 %}N{% endif %}{% if null <= 10 %}N{% endif %}{% if null > 10 %}N{% endif %}{% if null >= 10 %}N{% endif %}", empty_obj) == ""
+    assert must_render("{% if 10 < null %}N{% endif %}{% if 10 <= null %}N{% endif %}{% if 10 > null %}N{% endif %}{% if 10 >= null %}N{% endif %}", empty_obj) == ""
+    assert must_render("{% if nil == null %}Y{% endif %}", empty_obj) == "Y"
+    assert must_render("{% if 1 <> 2 %}Y{% endif %}{% if 2 <> 2 %}N{% endif %}", empty_obj) == "Y"
+}
+
+test "operators and Shopify Liquid right-to-left precedence for and/or" {
+    let tpl1: Template = parse("{% if a or b and c %}true{% else %}false{% endif %}")?
+    let tpl2: Template = parse("{% if a and b or c %}true{% else %}false{% endif %}")?
+
+    // a or (b and c)
+    assert tpl1.render_json("{\"a\": true, \"b\": true, \"c\": true}")? == "true"
+    assert tpl1.render_json("{\"a\": true, \"b\": true, \"c\": false}")? == "true"
+    assert tpl1.render_json("{\"a\": true, \"b\": false, \"c\": true}")? == "true"
+    assert tpl1.render_json("{\"a\": true, \"b\": false, \"c\": false}")? == "true"
+    assert tpl1.render_json("{\"a\": false, \"b\": true, \"c\": true}")? == "true"
+    assert tpl1.render_json("{\"a\": false, \"b\": true, \"c\": false}")? == "false"
+    assert tpl1.render_json("{\"a\": false, \"b\": false, \"c\": true}")? == "false"
+    assert tpl1.render_json("{\"a\": false, \"b\": false, \"c\": false}")? == "false"
+
+    // Right-to-left Shopify Liquid spec: a and (b or c)
+    // Crucial case: false and false or true => false and (false or true) => false!
+    assert tpl2.render_json("{\"a\": false, \"b\": false, \"c\": true}")? == "false"
+    assert tpl2.render_json("{\"a\": false, \"b\": true, \"c\": true}")? == "false"
+    assert tpl2.render_json("{\"a\": true, \"b\": false, \"c\": true}")? == "true"
+    assert tpl2.render_json("{\"a\": true, \"b\": true, \"c\": false}")? == "true"
+    assert tpl2.render_json("{\"a\": true, \"b\": false, \"c\": false}")? == "false"
+
+    // Strings containing "and"/"or" and identifiers starting with "and"/"or"
+    let awful: str = "{% if a == \"and\" and b == \"or\" and c == \"foo and bar\" and d == \"bar or baz\" and android.name == \"Roy\" and order.items_count == 0 %}YES{% endif %}"
+    let data: str = "{\"a\": \"and\", \"b\": \"or\", \"c\": \"foo and bar\", \"d\": \"bar or baz\", \"android\": {\"name\": \"Roy\"}, \"order\": {\"items_count\": 0}}"
+    assert must_render_json(awful, data) == "YES"
+
+    // `contains` on string, array, object
+    assert must_render_json("{% if s contains 'pack' %}Y{% endif %}", "{\"s\": \"backpack\"}") == "Y"
+    assert must_render_json("{% if arr contains 2 %}Y{% endif %}{% if arr contains 9 %}N{% endif %}", "{\"arr\": [1, 2, 3]}") == "Y"
+    assert must_render_json("{% if obj contains 'k' %}Y{% endif %}{% if obj contains 'z' %}N{% endif %}", "{\"obj\": {\"k\": 1}}") == "Y"
+}
+
+test "if, elsif, else, unless, and nested conditionals" {
+    let empty_obj: Object = Object.new()
+    assert must_render("{% if 0 == 0 %}0{% elsif 1 == 1 %}1{% else %}2{% endif %}", empty_obj) == "0"
+    assert must_render("{% if 0 != 0 %}0{% elsif 1 == 1 %}1{% else %}2{% endif %}", empty_obj) == "1"
+    assert must_render("{% if 0 != 0 %}0{% elsif 1 != 1 %}1{% else %}2{% endif %}", empty_obj) == "2"
+    assert must_render("{% unless false %}YES{% else %}NO{% endunless %}", empty_obj) == "YES"
+    assert must_render("{% unless true %}NO{% else %}YES{% endunless %}", empty_obj) == "YES"
+    assert must_render("{% unless true %}A{% elsif true %}B{% else %}C{% endunless %}", empty_obj) == "B"
+    assert must_render("{% if false %}{% if true %}NO{% else %}NONO{% endif %}{% else %}YES{% endif %}", empty_obj) == "YES"
+}
+
+test "case / when with comma, or, size, and else" {
+    let tpl: Template = parse("{% case x %}{% when 1 %}one{% when 2, 3 or 4 %}mid{% when 'hi' %}greet{% else %}other{% endcase %}")?
+    assert tpl.render_json("{\"x\": 1}")? == "one"
+    assert tpl.render_json("{\"x\": 2}")? == "mid"
+    assert tpl.render_json("{\"x\": 3}")? == "mid"
+    assert tpl.render_json("{\"x\": 4}")? == "mid"
+    assert tpl.render_json("{\"x\": \"hi\"}")? == "greet"
+    assert tpl.render_json("{\"x\": 99}")? == "other"
+    assert must_render_json("{% case a.size %}{% when 1 %}1{% when 2 %}2{% else %}other{% endcase %}", "{\"a\": [1, 2]}") == "2"
+    assert must_render_json("{% case x %}{% when 1 %}1{% endcase %}", "{\"x\": 2}") == ""
+}
+
+test "for loops: arrays, objects, ranges, forloop helpers, limit, offset, offset:continue, reversed, else, break, continue" {
+    assert must_render_json("{% for x in a %}{{ x }}{% endfor %}", "{\"a\": [1, 2, 3]}") == "123"
+    assert must_render_json("{% for x in a reversed %}{{ x }}{% endfor %}", "{\"a\": [1, 2, 3]}") == "321"
+    assert must_render_json("{% for x in (1..5) %}{{ x }}{% endfor %}", "{}") == "12345"
+    assert must_render_json("{% for x in (1..n.val) %}{{ x }}{% endfor %}", "{\"n\": {\"val\": 3}}") == "123"
+    assert must_render_json("{% for kv in obj %}{{ kv[0] }}={{ kv[1] }};{% endfor %}", "{\"obj\": {\"a\": 1, \"b\": 2}}") == "a=1;b=2;"
+
+    // forloop helpers
+    let helpers_tpl: str = "{% for x in a %}{{ forloop.index }}:{{ forloop.index0 }}:{{ forloop.rindex }}:{{ forloop.rindex0 }}:{{ forloop.first }}:{{ forloop.last }}:{{ forloop.length }}|{% endfor %}"
+    assert must_render_json(helpers_tpl, "{\"a\": [\"x\", \"y\"]}") == "1:0:2:1:true:false:2|2:1:1:0:false:true:2|"
+
+    // limit & offset
+    let nums: str = "{\"a\": [1, 2, 3, 4, 5, 6, 7, 8, 9, 0]}"
+    assert must_render_json("{% for i in a limit:2 %}{{ i }}{% endfor %}", nums) == "12"
+    assert must_render_json("{% for i in a limit: 4 offset: 2 %}{{ i }}{% endfor %}", nums) == "3456"
+    assert must_render_json("{% for i in a offset: 7 %}{{ i }}{% endfor %}", nums) == "890"
+
+    // offset: continue (pause & resume across multiple loops)
+    let resume_tpl: str = "{% for i in a limit:3 %}{{ i }}{% endfor %}-{% for i in a offset:continue limit:3 %}{{ i }}{% endfor %}-{% for i in a offset:continue limit:10 %}{{ i }}{% endfor %}"
+    assert must_render_json(resume_tpl, nums) == "123-456-7890"
+
+    // else branch on empty or nil
+    assert must_render_json("{% for i in a %}+{% else %}-{% endfor %}", "{\"a\": []}") == "-"
+    assert must_render_json("{% for i in a %}+{% else %}-{% endfor %}", "{\"a\": null}") == "-"
+
+    // break & continue (inner loop only) + parentloop
+    let nested_break: str = "{% for row in m %}{% for i in row %}{% if i == 1 %}{% break %}{% endif %}{{ forloop.parentloop.index }}:{{ i }},{% endfor %}{% endfor %}"
+    assert must_render_json(nested_break, "{\"m\": [[1, 2], [3, 4], [5, 6]]}") == "2:3,2:4,3:5,3:6,"
+
+    let cont_tpl: str = "{% for i in (1..5) %}{% if i == 3 %}{% continue %}{% endif %}{{ i }}{% endfor %}"
+    assert must_render_json(cont_tpl, "{}") == "1245"
+
+    // break / continue outside any loop should not error
+    assert must_render_json("{% break %}", "{}") == ""
+    assert must_render_json("{% continue %}", "{}") == ""
+}
+
+test "tablerow with cols, limit, offset, empty, and tablerowloop counters" {
+    let nums: str = "{\"numbers\": [1, 2, 3, 4, 5, 6]}"
+    assert must_render_json("{% tablerow n in numbers cols:3 %} {{ n }} {% endtablerow %}", nums)
+        == "<tr class=\"row1\">\n<td class=\"col1\"> 1 </td><td class=\"col2\"> 2 </td><td class=\"col3\"> 3 </td></tr>\n<tr class=\"row2\"><td class=\"col1\"> 4 </td><td class=\"col2\"> 5 </td><td class=\"col3\"> 6 </td></tr>\n"
+    assert must_render_json("{% tablerow n in numbers cols:3 %} {{ n }} {% endtablerow %}", "{\"numbers\": []}")
+        == "<tr class=\"row1\">\n</tr>\n"
+    assert must_render_json("{% tablerow n in numbers cols:2 %}{{ tablerowloop.col }}:{{ tablerowloop.row }}{% endtablerow %}", nums)
+        == "<tr class=\"row1\">\n<td class=\"col1\">1:1</td><td class=\"col2\">2:1</td></tr>\n<tr class=\"row2\"><td class=\"col1\">1:2</td><td class=\"col2\">2:2</td></tr>\n<tr class=\"row3\"><td class=\"col1\">1:3</td><td class=\"col2\">2:3</td></tr>\n"
+    assert must_render_json("{% tablerow n in numbers cols:3 offset:1 limit:6 %} {{ n }} {% endtablerow %}", "{\"numbers\": [0, 1, 2, 3, 4, 5, 6, 7]}")
+        == "<tr class=\"row1\">\n<td class=\"col1\"> 1 </td><td class=\"col2\"> 2 </td><td class=\"col3\"> 3 </td></tr>\n<tr class=\"row2\"><td class=\"col1\"> 4 </td><td class=\"col2\"> 5 </td><td class=\"col3\"> 6 </td></tr>\n"
+}
+
+test "cycle, assign, capture, increment, decrement, echo, and ifchanged" {
+    let empty_obj: Object = Object.new()
+    // Cycle unnamed & named
+    assert must_render("{% cycle 'one', 'two', 'three' %}-{% cycle 'one', 'two', 'three' %}-{% cycle 'one', 'two', 'three' %}-{% cycle 'one', 'two', 'three' %}", empty_obj)
+        == "one-two-three-one"
+    assert must_render("{% cycle 'a': '1', '2' %}{% cycle 'b': '1', '2' %}{% cycle 'a': '1', '2' %}{% cycle 'b': '1', '2' %}", empty_obj)
+        == "1122"
+    let bad_cycle: Result<str, Error> = try { render("{% cycle c: 1, 2 %}{% cycle c: 1 %}", empty_obj)? }
+    assert bad_cycle is .Err(Error { kind: .CycleMismatch, .. })
+
+    // Hyphenated assign & filter chain in assign
+    assert must_render_json("a-b:{{ a-b }} {% assign a-b = 'hi' | upcase %}a-b:{{ a-b }}", "{\"a-b\": \"1\"}") == "a-b:1 a-b:HI"
+
+    // Capture
+    assert must_render_json("{% capture v %}{{ x }} foo {% endcapture %}{{ v }}{{ v }}", "{\"x\": \"bar\"}") == "bar foo bar foo "
+
+    // Increment / decrement separate namespace from assign
+    assert must_render("{% increment val %}{{ val }}", empty_obj) == "01"
+    assert must_render("{% decrement val %}{{ val }}", empty_obj) == "-1-1"
+    assert must_render("{% increment val %}{% increment val %}{% decrement val %}{% decrement val %}", empty_obj) == "0110"
+    assert must_render("{%- assign val = 9 -%}{% increment val %}{% increment val %}{{ val }}", empty_obj) == "019"
+
+    // Echo
+    assert must_render("{% echo 'hello' | upcase | append: '!' %}", empty_obj) == "HELLO!"
+
+    // IfChanged
+    let ic_tpl: str = "{% for a in (0..10) %}{% ifchanged %}\nHey! {% if a > 5 %}Big!{% endif %}{% endifchanged %}{% endfor %}"
+    assert must_render(ic_tpl, empty_obj) == "\nHey! \nHey! Big!"
+}
+
+test "raw, nested comments, inline # comments, and multi-line {% liquid %} tag" {
+    let empty_obj: Object = Object.new()
+    // Raw tag edge cases
+    assert must_render("{% raw %}{% comment %} test {% endcomment %}{% endraw %}", empty_obj) == "{% comment %} test {% endcomment %}"
+    assert must_render("{% raw %}{{ test }}{% endraw %}", empty_obj) == "{{ test }}"
+    assert must_render("{% raw %} Foobar {% invalid {% {% endraw {% endraw %}", empty_obj) == " Foobar {% invalid {% {% endraw "
+    assert must_render("{% raw %} test {% raw %} {% {% endraw %}endraw %}", empty_obj) == " test {% raw %} {% endraw %}"
+    assert must_render("{% raw %} Foobar {{ invalid {% endraw %}{{ 1 }}", empty_obj) == " Foobar {{ invalid 1"
+
+    // Comment blocks (nested + raw inside comment)
+    assert must_render("foo{% comment %}comment{% endcomment %}bar", empty_obj) == "foobar"
+    assert must_render("{% comment %} 1 {% comment %} 2 {% endcomment %} 3 {% endcomment %}", empty_obj) == ""
+    assert must_render("{% comment %}{% raw %} {{%%%%}}  }} { {% endcomment %} {% comment {% endraw %} {% endcomment %}", empty_obj) == ""
+
+    // Inline # comment with apostrophe & trim
+    assert must_render("a{% # don't break on 'quotes' %}b", empty_obj) == "ab"
+    assert must_render("a  {%- # stripped comment -%}  b", empty_obj) == "ab"
+
+    // Multi-line {% liquid ... %} tag
+    let liquid_src: str = """
+{%- liquid
+  # compute greeting for list
+  assign label = 'Item' | upcase
+  for n in (1..3)
+    if n == 2
+      echo label | append: ':TWO;'
+    else
+      echo label | append: ':' | append: n | append: ';'
+    endif
+  endfor
+-%}
+"""
+    assert must_render(liquid_src, empty_obj) == "ITEM:1;ITEM:TWO;ITEM:3;"
+}
+
+test "template reuse does not pollute globals or assigns across renders" {
+    let tpl: Template = parse("{{ test }}{% assign test = 'bar' %}{{ test }}")?
+    let g1: Object = Object.from_json("{\"test\": \"baz\"}")?
+    let g2: Object = Object.from_json("{\"test\": \"foo\"}")?
+    assert tpl.render(g1)? == "bazbar"
+    assert tpl.render(g1)? == "bazbar"
+    assert tpl.render(g2)? == "foobar"
+    assert tpl.render(g1)? == "bazbar"
+}

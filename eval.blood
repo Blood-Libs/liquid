@@ -1,0 +1,2010 @@
+/// Zero-copy Liquid template evaluator, in-memory `PartialStore`, and `Engine` API.
+///
+/// Performance guarantees:
+/// - Pre-compiled `Template` is borrowed via `view` (never cloned on render).
+/// - Root context `Object` is borrowed read-only throughout rendering and loops (never cloned).
+/// - Output streams directly into one pre-sized `std.text.Builder`.
+/// - `for` loops over `(a..b)` ranges use O(1) memory with zero element allocations.
+/// - `for` loops over global arrays track a compact index path instead of cloning elements per iteration.
+/// - `forloop` / `tablerowloop` properties read directly from `LoopFrame` fields with zero allocations.
+namespace liquid
+
+// ============================================================================
+// In-Memory PartialStore (Zero Disk I/O, `caps: []`)
+// ============================================================================
+
+/// Pre-compiled in-memory partial store backed by `std.SecureMap` (`caps: []`).
+pub struct PartialStore {
+    priv partials: std.SecureMap<str, Template>
+}
+
+/// Create an empty `PartialStore`.
+pub fn PartialStore.new() -> PartialStore {
+    PartialStore.with_key(default_sip_key())
+}
+
+/// Create an empty `PartialStore` using a caller-provided SipHash key.
+pub fn PartialStore.with_key(key: std.crypto.SipKey) -> PartialStore {
+    PartialStore {
+        partials: std.SecureMap.with_key<str, Template>(key),
+    }
+}
+
+/// Compile and register a partial template under `name`.
+pub fn PartialStore.add(mut store: PartialStore, name: str, src: str) fails { Error } {
+    let tpl: Template = parse_named(src, .Some(name.clone()))?
+    store.partials.insert(name.clone(), move tpl)
+}
+
+/// Register an already-compiled `Template` under `name`.
+pub fn PartialStore.add_template(mut store: PartialStore, name: str, move tpl: Template) {
+    store.partials.insert(name.clone(), move tpl)
+}
+
+/// True iff `store` contains a partial named `name` (or `"$name.liquid"`).
+pub fn PartialStore.contains(store: PartialStore, name: str) -> bool {
+    if store.partials.contains_str(name) { return true }
+    if !name.ends_with(".liquid") {
+        let with_ext: str = name.clone()
+        with_ext.push(".liquid")
+        return store.partials.contains_str(with_ext)
+    }
+    false
+}
+
+/// Borrow a compiled partial by `name` (falling back to `"$name.liquid"`), 0 copies.
+pub fn PartialStore.get_view(store: PartialStore, name: str) -> Option<view Template> {
+    if store.partials.get_view_str(name) is .Some(t) {
+        return .Some(t)
+    }
+    if !name.ends_with(".liquid") {
+        let with_ext: str = name.clone()
+        with_ext.push(".liquid")
+        return store.partials.get_view_str(with_ext)
+    }
+    .None
+}
+
+/// Number of registered partials in `store`.
+pub fn PartialStore.len(store: PartialStore) -> u64 {
+    store.partials.len()
+}
+
+/// True iff `store` has no partials.
+pub fn PartialStore.is_empty(store: PartialStore) -> bool {
+    store.partials.is_empty()
+}
+
+// ============================================================================
+// High-Level Engine & Template Entry Points
+// ============================================================================
+
+/// Configured Liquid template engine holding pre-compiled templates, in-memory partials,
+/// strictness settings, and resource limits.
+pub struct Engine {
+    priv templates: std.SecureMap<str, Template>
+    priv partials: PartialStore
+    priv strict_variables: bool = false
+    priv strict_filters: bool = true
+    priv limits: Limits = Limits { max_recursion_depth: 64u64, max_steps: 1000000u64, max_range_len: 100000u64 }
+}
+
+/// Create a new Liquid `Engine` with standard Shopify Liquid defaults
+/// (`strict_variables: false`, `strict_filters: true`, default safety limits).
+pub fn Engine.new() -> Engine {
+    Engine.with_key(default_sip_key())
+}
+
+/// Create a new Liquid `Engine` with a caller-provided SipHash key.
+pub fn Engine.with_key(key: std.crypto.SipKey) -> Engine {
+    Engine {
+        templates: std.SecureMap.with_key<str, Template>(key),
+        partials: PartialStore.with_key(key),
+    }
+}
+
+/// Enable or disable strict variable checking (missing variables fail with `ErrorKind.UnknownVariable`).
+pub fn Engine.set_strict_variables(mut e: Engine, enabled: bool) {
+    e.strict_variables = enabled
+}
+
+/// Whether strict variable checking is enabled.
+pub fn Engine.strict_variables(e: Engine) -> bool {
+    e.strict_variables
+}
+
+/// Enable or disable strict filter checking (unknown filters fail with `ErrorKind.UnknownFilter`).
+pub fn Engine.set_strict_filters(mut e: Engine, enabled: bool) {
+    e.strict_filters = enabled
+}
+
+/// Whether strict filter checking is enabled.
+pub fn Engine.strict_filters(e: Engine) -> bool {
+    e.strict_filters
+}
+
+/// Override execution safety limits (`max_recursion_depth`, `max_steps`, `max_range_len`).
+pub fn Engine.set_limits(mut e: Engine, limits: Limits) {
+    e.limits = limits
+}
+
+/// Return active safety limits.
+pub fn Engine.limits(e: Engine) -> Limits {
+    e.limits
+}
+
+/// Parse a template string using `e`.
+pub fn Engine.parse(e: Engine, src: str) -> Template fails { Error } {
+    let _ = e.strict_filters
+    parse(src)?
+}
+
+/// Pre-compile and register a partial in `e`'s in-memory `PartialStore`.
+pub fn Engine.add_partial(mut e: Engine, name: str, src: str) fails { Error } {
+    e.partials.add(name, src)?
+}
+
+/// Pre-compile and register a named template in `e`.
+pub fn Engine.register_template(mut e: Engine, name: str, src: str) fails { Error } {
+    let tpl: Template = parse_named(src, .Some(name.clone()))?
+    e.templates.insert(name.clone(), move tpl)
+}
+
+/// Render a pre-compiled `Template` against a read-only `Object` context (zero context cloning).
+pub fn Engine.render(e: Engine, tpl: Template, globals: Object) -> str fails { Error } {
+    provide { NoCustomFilters } {
+        e.render_with_filters(tpl, globals)?
+    }
+}
+
+/// Render a pre-compiled `Template` using a custom `FilterProvider` layer.
+pub fn Engine.render_with_filters(e: Engine, tpl: Template, globals: Object) -> str needs { FilterProvider } fails { Error } {
+    let cfg: EvalConfig = EvalConfig {
+        strict_variables: e.strict_variables,
+        strict_filters: e.strict_filters,
+        limits: e.limits,
+    }
+    eval_template_root(tpl, globals, e.partials, cfg)?
+}
+
+/// Parse and render a Liquid template string against `globals`.
+pub fn Engine.render_str(e: Engine, src: str, globals: Object) -> str fails { Error } {
+    let tpl: Template = parse(src)?
+    e.render(tpl, globals)?
+}
+
+/// Render a pre-compiled `Template` against a JSON object string.
+pub fn Engine.render_json(e: Engine, tpl: Template, json: str) -> str fails { Error } {
+    let globals: Object = Object.from_json(json)?
+    e.render(tpl, globals)?
+}
+
+/// Render a previously registered template by `name` (zero-copy borrow via `get_view_str`).
+pub fn Engine.render_named(e: Engine, name: str, globals: Object) -> str fails { Error } {
+    let .Some(tpl) = e.templates.get_view_str(name) else {
+        fail Error.new(.PartialNotFound, "template '$name' not found")
+    }
+    e.render(tpl, globals)?
+}
+
+/// Render `tpl` against read-only `globals` with default settings and no partials.
+pub fn Template.render(tpl: Template, globals: Object) -> str fails { Error } {
+    let empty_partials: PartialStore = PartialStore.new()
+    let cfg: EvalConfig = EvalConfig {
+        strict_variables: false,
+        strict_filters: true,
+        limits: Limits.default(),
+    }
+    provide { NoCustomFilters } {
+        eval_template_root(tpl, globals, empty_partials, cfg)?
+    }
+}
+
+/// Render `tpl` against read-only `globals` using an in-memory `PartialStore`.
+pub fn Template.render_with_partials(tpl: Template, globals: Object, partials: PartialStore) -> str fails { Error } {
+    let cfg: EvalConfig = EvalConfig {
+        strict_variables: false,
+        strict_filters: true,
+        limits: Limits.default(),
+    }
+    provide { NoCustomFilters } {
+        eval_template_root(tpl, globals, partials, cfg)?
+    }
+}
+
+/// Render `tpl` against a JSON object string.
+pub fn Template.render_json(tpl: Template, json: str) -> str fails { Error } {
+    let globals: Object = Object.from_json(json)?
+    tpl.render(globals)?
+}
+
+/// One-shot convenience: parse `src` and render against `globals`.
+pub fn render(src: str, globals: Object) -> str fails { Error } {
+    let tpl: Template = parse(src)?
+    tpl.render(globals)?
+}
+
+/// One-shot convenience: parse `src` and render against a JSON object string.
+pub fn render_json(src: str, json: str) -> str fails { Error } {
+    let tpl: Template = parse(src)?
+    tpl.render_json(json)?
+}
+
+// ============================================================================
+// Runtime State & Zero-Copy Loop / Scope Structures
+// ============================================================================
+
+@derive(Copy, Eq)
+priv struct EvalConfig {
+    strict_variables: bool
+    strict_filters: bool
+    limits: Limits
+}
+
+@derive(Copy, Eq)
+priv enum ControlFlow {
+    Normal
+    Break
+    Continue
+}
+
+priv enum GlobalStep {
+    Field(str)
+    Index(u64)
+}
+
+priv enum LoopBinding {
+    /// Zero-allocation integer range element (`{% for i in (1..1000) %}`).
+    RangeInt(i64)
+    /// Zero-clone reference into immutable root `globals` array (`globals[path][elem_idx]`).
+    GlobalArray {
+        path: Vec<GlobalStep>
+        elem_idx: u64
+    }
+    /// Owned fallback item (for arrays built by `assign`, object `[k, v]` pairs, or `render for`).
+    Owned(Value)
+}
+
+priv struct LoopFrame {
+    var: str
+    binding: LoopBinding
+    index0: u64
+    length: u64
+    is_tablerow: bool
+    cols: u64
+    col0: u64
+    row1: u64
+}
+
+priv struct CounterEntry {
+    key: str
+    val: i64
+}
+
+priv struct CycleEntry {
+    key: str
+    next_idx: u64
+}
+
+priv struct OffsetEntry {
+    key: str
+    next_offset: u64
+}
+
+priv struct EvalState {
+    assigns: Vec<ObjectEntry>
+    local_scopes: Vec<Vec<ObjectEntry>>
+    loop_stack: Vec<LoopFrame>
+    counters: Vec<CounterEntry>
+    cycles: Vec<CycleEntry>
+    for_offsets: Vec<OffsetEntry>
+    last_ifchanged: Option<str>
+    flow: ControlFlow
+    in_render: bool
+    depth: u64
+    steps: u64
+}
+
+priv fn eval_state_new(in_render: bool, depth: u64, steps: u64) -> EvalState {
+    EvalState {
+        assigns: [],
+        local_scopes: [],
+        loop_stack: [],
+        counters: [],
+        cycles: [],
+        for_offsets: [],
+        last_ifchanged: .None,
+        flow: .Normal,
+        in_render,
+        depth,
+        steps,
+    }
+}
+
+priv fn tick_step(mut st: EvalState, cfg: EvalConfig, tpl_name: Option<str>, line: u32, col: u32) fails { Error } {
+    st.steps += 1u64
+    if st.steps > cfg.limits.max_steps {
+        fail Error.at(.StepLimit, "exceeded maximum evaluation steps", tpl_name, line, col)
+    }
+}
+
+priv fn set_assign(mut st: EvalState, key: str, move val: Value) {
+    let i: u64 = 0u64
+    while i < st.assigns.len() {
+        if st.assigns[i].key == key {
+            st.assigns[i].value = move val
+            return
+        }
+        i += 1u64
+    }
+    st.assigns.push(ObjectEntry { key: key.clone(), value: move val })
+}
+
+priv fn get_assign_view(st: EvalState, key: str) -> Option<view Value> {
+    let i: u64 = st.assigns.len()
+    while i > 0u64 {
+        i -= 1u64
+        if st.assigns[i].key == key {
+            return .Some(st.assigns[i].value)
+        }
+    }
+    .None
+}
+
+priv fn get_local_view(st: EvalState, key: str) -> Option<view Value> {
+    let s: u64 = st.local_scopes.len()
+    while s > 0u64 {
+        s -= 1u64
+        let frame: [ObjectEntry] = st.local_scopes[s].view_of()
+        let i: u64 = frame.len()
+        while i > 0u64 {
+            i -= 1u64
+            if frame[i].key == key {
+                return .Some(frame[i].value)
+            }
+        }
+    }
+    .None
+}
+
+priv fn get_counter(st: EvalState, key: str) -> Option<i64> {
+    let i: u64 = 0u64
+    while i < st.counters.len() {
+        if st.counters[i].key == key {
+            return .Some(st.counters[i].val)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn set_counter(mut st: EvalState, key: str, val: i64) {
+    let i: u64 = 0u64
+    while i < st.counters.len() {
+        if st.counters[i].key == key {
+            st.counters[i].val = val
+            return
+        }
+        i += 1u64
+    }
+    st.counters.push(CounterEntry { key: key.clone(), val })
+}
+
+priv fn next_cycle_index(mut st: EvalState, key: str, count: u64, tpl_name: Option<str>, line: u32, col: u32) -> u64 fails { Error } {
+    let i: u64 = 0u64
+    while i < st.cycles.len() {
+        if st.cycles[i].key == key {
+            let idx: u64 = st.cycles[i].next_idx
+            if idx >= count {
+                fail Error.at(.CycleMismatch, "cycle index out of bounds for group '$key'", tpl_name, line, col)
+            }
+            st.cycles[i].next_idx = (idx + 1u64) % count
+            return idx
+        }
+        i += 1u64
+    }
+    if count == 0u64 {
+        fail Error.at(.CycleMismatch, "empty cycle list", tpl_name, line, col)
+    }
+    st.cycles.push(CycleEntry { key: key.clone(), next_idx: 1u64 % count })
+    0u64
+}
+
+priv fn get_for_offset(st: EvalState, key: str) -> u64 {
+    let i: u64 = 0u64
+    while i < st.for_offsets.len() {
+        if st.for_offsets[i].key == key {
+            return st.for_offsets[i].next_offset
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+priv fn set_for_offset(mut st: EvalState, key: str, next_offset: u64) {
+    let i: u64 = 0u64
+    while i < st.for_offsets.len() {
+        if st.for_offsets[i].key == key {
+            st.for_offsets[i].next_offset = next_offset
+            return
+        }
+        i += 1u64
+    }
+    st.for_offsets.push(OffsetEntry { key: key.clone(), next_offset })
+}
+
+// ============================================================================
+// Core Template Evaluator
+// ============================================================================
+
+priv fn eval_template_root(tpl: Template, globals: Object, partials: PartialStore, cfg: EvalConfig) -> str needs { FilterProvider } fails { Error } {
+    let cap: u64 = tpl.source_len + (tpl.source_len >> 2u64) + 32u64
+    let out = std.text.Builder.with_capacity(cap)
+    let st: EvalState = eval_state_new(false, 0u64, 0u64)
+    eval_nodes(tpl.nodes.view_of(), globals, partials, cfg, mut st, mut out, tpl.name)?
+    out.finish()
+}
+
+priv fn eval_nodes(
+    nodes: [Node],
+    globals: Object,
+    partials: PartialStore,
+    cfg: EvalConfig,
+    mut st: EvalState,
+    mut out: std.text.Builder,
+    tpl_name: Option<str>,
+) needs { FilterProvider } fails { Error } {
+    let i: u64 = 0u64
+    let n: u64 = nodes.len()
+    while i < n {
+        if st.flow != .Normal {
+            return
+        }
+        eval_node(nodes[i], globals, partials, cfg, mut st, mut out, tpl_name)?
+        i += 1u64
+    }
+}
+
+priv fn eval_node(
+    node: Node,
+    globals: Object,
+    partials: PartialStore,
+    cfg: EvalConfig,
+    mut st: EvalState,
+    mut out: std.text.Builder,
+    tpl_name: Option<str>,
+) needs { FilterProvider } fails { Error } {
+    match node {
+        .Text(t) => {
+            out.push_str(t)
+        }
+        .Output(chain) => {
+            tick_step(mut st, cfg, tpl_name, chain.line, chain.col)?
+            // Zero-copy fast path: output a plain variable path with no filters directly into `out`.
+            if chain.filters.is_empty() {
+                if chain.expr is .Var(vp) {
+                    if try_push_var_path_direct(vp, globals, st, mut out) {
+                        return
+                    }
+                }
+            }
+            let val: Value = eval_filter_chain(chain, globals, partials, cfg, mut st, tpl_name)?
+            push_value_rendered(mut out, val)
+        }
+        .If { branches, else_body, line, col } => {
+            tick_step(mut st, cfg, tpl_name, line, col)?
+            let i: u64 = 0u64
+            while i < branches.len() {
+                if eval_cond(branches[i].cond, globals, partials, cfg, mut st, tpl_name, line, col)? {
+                    eval_nodes(branches[i].body.view_of(), globals, partials, cfg, mut st, mut out, tpl_name)?
+                    return
+                }
+                i += 1u64
+            }
+            if !else_body.is_empty() {
+                eval_nodes(else_body.view_of(), globals, partials, cfg, mut st, mut out, tpl_name)?
+            }
+        }
+        .Unless { cond, body, else_body, line, col } => {
+            tick_step(mut st, cfg, tpl_name, line, col)?
+            if !eval_cond(cond, globals, partials, cfg, mut st, tpl_name, line, col)? {
+                eval_nodes(body.view_of(), globals, partials, cfg, mut st, mut out, tpl_name)?
+            } else if !else_body.is_empty() {
+                eval_nodes(else_body.view_of(), globals, partials, cfg, mut st, mut out, tpl_name)?
+            }
+        }
+        .Case { target, whens, else_body, line, col } => {
+            tick_step(mut st, cfg, tpl_name, line, col)?
+            let target_val: Value = eval_expr(target, globals, partials, cfg, mut st, tpl_name, line, col, true)?
+            let matched_any: bool = false
+            let i: u64 = 0u64
+            while i < whens.len() {
+                let w: view WhenBranch = whens[i]
+                let hit: bool = false
+                let j: u64 = 0u64
+                while j < w.values.len() {
+                    let cand: Value = eval_expr(w.values[j], globals, partials, cfg, mut st, tpl_name, line, col, true)?
+                    if liquid_eq(target_val, cand) {
+                        hit = true
+                        break
+                    }
+                    j += 1u64
+                }
+                if hit {
+                    matched_any = true
+                    eval_nodes(w.body.view_of(), globals, partials, cfg, mut st, mut out, tpl_name)?
+                    break
+                }
+                i += 1u64
+            }
+            if !matched_any && !else_body.is_empty() {
+                eval_nodes(else_body.view_of(), globals, partials, cfg, mut st, mut out, tpl_name)?
+            }
+        }
+        .For { var, source, source_key, limit, offset, reversed, body, else_body, line, col } => {
+            tick_step(mut st, cfg, tpl_name, line, col)?
+            eval_for(var, source, source_key, limit, offset, reversed, body.view_of(), else_body.view_of(), globals, partials, cfg, mut st, mut out, tpl_name, line, col)?
+        }
+        .TableRow { var, source, cols, limit, offset, body, line, col } => {
+            tick_step(mut st, cfg, tpl_name, line, col)?
+            eval_tablerow(var, source, cols, limit, offset, body.view_of(), globals, partials, cfg, mut st, mut out, tpl_name, line, col)?
+        }
+        .Assign { name, value, line, col } => {
+            tick_step(mut st, cfg, tpl_name, line, col)?
+            let v: Value = eval_filter_chain(value, globals, partials, cfg, mut st, tpl_name)?
+            set_assign(mut st, name, move v)
+        }
+        .Capture { name, body, line, col } => {
+            tick_step(mut st, cfg, tpl_name, line, col)?
+            let cap_out = std.text.Builder.with_capacity(64u64)
+            eval_nodes(body.view_of(), globals, partials, cfg, mut st, mut cap_out, tpl_name)?
+            set_assign(mut st, name, .String(cap_out.finish()))
+        }
+        .Increment { name, line, col } => {
+            tick_step(mut st, cfg, tpl_name, line, col)?
+            let cur: i64 = match get_counter(st, name) {
+                .Some(n) => n,
+                .None => 0i64,
+            }
+            out.push_i64(cur)
+            set_counter(mut st, name, cur + 1i64)
+        }
+        .Decrement { name, line, col } => {
+            tick_step(mut st, cfg, tpl_name, line, col)?
+            let cur: i64 = match get_counter(st, name) {
+                .Some(n) => n,
+                .None => 0i64,
+            }
+            let next: i64 = cur - 1i64
+            out.push_i64(next)
+            set_counter(mut st, name, next)
+        }
+        .Cycle { group, default_key, values, line, col } => {
+            tick_step(mut st, cfg, tpl_name, line, col)?
+            let key: str = match group {
+                .Some(gexpr) => eval_cycle_group_key(gexpr, globals, partials, cfg, mut st, tpl_name, line, col)?,
+                .None => default_key.clone(),
+            }
+            let idx: u64 = next_cycle_index(mut st, key, values.len(), tpl_name, line, col)?
+            let val: Value = eval_expr(values[idx], globals, partials, cfg, mut st, tpl_name, line, col, false)?
+            push_value_rendered(mut out, val)
+        }
+        .Break { line, col } => {
+            tick_step(mut st, cfg, tpl_name, line, col)?
+            st.flow = .Break
+        }
+        .Continue { line, col } => {
+            tick_step(mut st, cfg, tpl_name, line, col)?
+            st.flow = .Continue
+        }
+        .IfChanged { body, line, col } => {
+            tick_step(mut st, cfg, tpl_name, line, col)?
+            let tmp = std.text.Builder.with_capacity(64u64)
+            eval_nodes(body.view_of(), globals, partials, cfg, mut st, mut tmp, tpl_name)?
+            let rendered: str = tmp.finish()
+            let changed: bool = match st.last_ifchanged {
+                .Some(prev) => prev != rendered,
+                .None => true,
+            }
+            if changed {
+                out.push_str(rendered)
+                st.last_ifchanged = .Some(move rendered)
+            }
+        }
+        .Include { partial, mode, vars, line, col } => {
+            tick_step(mut st, cfg, tpl_name, line, col)?
+            if st.in_render {
+                fail Error.at(.IncludeInRender, "include usage is not allowed inside render", tpl_name, line, col)
+            }
+            eval_include(partial, mode, vars.view_of(), globals, partials, cfg, mut st, mut out, tpl_name, line, col)?
+        }
+        .Render { partial, mode, vars, line, col } => {
+            tick_step(mut st, cfg, tpl_name, line, col)?
+            eval_render(partial, mode, vars.view_of(), globals, partials, cfg, mut st, mut out, tpl_name, line, col)?
+        }
+    }
+}
+
+priv fn eval_cycle_group_key(
+    gexpr: Expr,
+    globals: Object,
+    partials: PartialStore,
+    cfg: EvalConfig,
+    mut st: EvalState,
+    tpl_name: Option<str>,
+    line: u32,
+    col: u32,
+) -> str needs { FilterProvider } fails { Error } {
+    // If `group` is a bare variable name that isn't bound, treat its name as the group label (matches `liquid-rust`).
+    if gexpr is .Var(vp) {
+        if vp.segs.is_empty() {
+            let v: Value = eval_var_path(vp, globals, partials, cfg, mut st, tpl_name, line, col, true)?
+            if v is .Nil {
+                return vp.root.clone()
+            }
+            return v.to_liquid_str()
+        }
+    }
+    let v: Value = eval_expr(gexpr, globals, partials, cfg, mut st, tpl_name, line, col, true)?
+    v.to_liquid_str()
+}
+
+// ============================================================================
+// Loops (`for` and `tablerow`) — Zero-Clone Global Array & O(1) Range Paths
+// ============================================================================
+
+priv enum LoopSource {
+    /// Inclusive integer range `[start, end]` (empty when `start > end`).
+    Range { start: i64, end: i64 }
+    /// Direct path to an immutable `Value.Array` inside root `globals` (0 cloning!).
+    GlobalArray { path: Vec<GlobalStep>, total_len: u64 }
+    /// Owned vector of items (from assigns, object `[k, v]` pairs, or expressions).
+    OwnedVec(Vec<Value>)
+}
+
+priv fn eval_range_bound(
+    e: Expr,
+    globals: Object,
+    partials: PartialStore,
+    cfg: EvalConfig,
+    mut st: EvalState,
+    tpl_name: Option<str>,
+    line: u32,
+    col: u32,
+) -> i64 needs { FilterProvider } fails { Error } {
+    let v: Value = eval_expr(e, globals, partials, cfg, mut st, tpl_name, line, col, false)?
+    match v {
+        .Int(n) => n,
+        .Float(x) => x.to_i64(),
+        .String(s) => match parse_i64_trimmed(s) {
+            .Some(n) => n,
+            .None => 0i64,
+        }
+        .Nil => 0i64,
+        _ => fail Error.at(.InvalidInput, "range bound must be an integer", tpl_name, line, col),
+    }
+}
+
+/// Try to resolve `vp` directly into immutable root `globals` as a `Value.Array` without cloning.
+priv fn try_resolve_global_array(
+    vp: VarPath,
+    globals: Object,
+    partials: PartialStore,
+    cfg: EvalConfig,
+    mut st: EvalState,
+    tpl_name: Option<str>,
+    line: u32,
+    col: u32,
+) -> Option<(Vec<GlobalStep>, u64)> needs { FilterProvider } fails { Error } {
+    // Only safe when `vp.root` is not shadowed by loop_stack, local_scopes, or assigns!
+    if vp.root == "forloop" || vp.root == "tablerowloop" || vp.root == "tablerow" {
+        return .None
+    }
+    if find_loop_var(st, vp.root).is_some() || get_local_view(st, vp.root).is_some() || get_assign_view(st, vp.root).is_some() {
+        return .None
+    }
+    let .Some(first_v) = globals.get_view(vp.root) else { return .None }
+    let steps: Vec<GlobalStep> = [GlobalStep.Field(vp.root.clone())]
+    if vp.segs.is_empty() {
+        if first_v is .Array(xs) {
+            return .Some((move steps, xs.len()))
+        }
+        return .None
+    }
+    // Resolve remaining segments to concrete GlobalSteps
+    let seg_i: u64 = 0u64
+    while seg_i < vp.segs.len() {
+        match vp.segs[seg_i] {
+            .Field(f) => {
+                if f == "first" || f == "last" || f == "size" || f == "empty?" {
+                    // Could be virtual property; verify via concrete walk below
+                    steps.push(.Field(f.clone()))
+                } else {
+                    steps.push(.Field(f.clone()))
+                }
+            }
+            .Index(ie) => {
+                let iv: Value = eval_expr(ie, globals, partials, cfg, mut st, tpl_name, line, col, false)?
+                match iv {
+                    .String(k) => steps.push(.Field(move k)),
+                    .Int(idx) => {
+                        if idx < 0i64 { return .None }
+                        steps.push(.Index(idx.to_u64()))
+                    }
+                    _ => return .None,
+                }
+            }
+        }
+        seg_i += 1u64
+    }
+    // Verify the concrete path lands on a `Value.Array` in `globals`
+    let .Some(target) = walk_global_steps(globals, steps.view_of()) else { return .None }
+    if target is .Array(xs) {
+        return .Some((move steps, xs.len()))
+    }
+    .None
+}
+
+priv fn walk_global_steps(globals: Object, steps: [GlobalStep]) -> Option<view Value> {
+    if steps.is_empty() { return .None }
+    let cur: view Value = match steps[0u64] {
+        .Field(k) => {
+            let .Some(v) = globals.get_view(k) else { return .None }
+            v
+        }
+        .Index(_) => return .None,
+    }
+    let i: u64 = 1u64
+    while i < steps.len() {
+        cur = match steps[i] {
+            .Field(k) => {
+                let .Some(v) = cur.get_view(k) else { return .None }
+                v
+            }
+            .Index(idx) => {
+                let .Some(v) = cur.at_view(idx) else { return .None }
+                v
+            }
+        }
+        i += 1u64
+    }
+    .Some(cur)
+}
+
+priv fn resolve_loop_source(
+    source: Expr,
+    globals: Object,
+    partials: PartialStore,
+    cfg: EvalConfig,
+    mut st: EvalState,
+    tpl_name: Option<str>,
+    line: u32,
+    col: u32,
+    strict_iterable: bool,
+) -> LoopSource needs { FilterProvider } fails { Error } {
+    match source {
+        .Range { start, end } => {
+            let s: i64 = eval_range_bound(start, globals, partials, cfg, mut st, tpl_name, line, col)?
+            let e: i64 = eval_range_bound(end, globals, partials, cfg, mut st, tpl_name, line, col)?
+            if e >= s {
+                let span_u: u64 = (e.to_u64()).wrapping_sub(s.to_u64())
+                if span_u >= cfg.limits.max_range_len {
+                    fail Error.at(.RangeLimit, "range length exceeds max_range_len limit", tpl_name, line, col)
+                }
+            }
+            .Range { start: s, end: e }
+        }
+        .Var(vp) => {
+            if try_resolve_global_array(vp, globals, partials, cfg, mut st, tpl_name, line, col)? is .Some(pair) {
+                return .GlobalArray { path: move pair.0, total_len: pair.1 }
+            }
+            let val: Value = eval_var_path(vp, globals, partials, cfg, mut st, tpl_name, line, col, !strict_iterable)?
+            value_to_loop_source(move val, strict_iterable, tpl_name, line, col)?
+        }
+        _ => {
+            let val: Value = eval_expr(source, globals, partials, cfg, mut st, tpl_name, line, col, false)?
+            value_to_loop_source(move val, strict_iterable, tpl_name, line, col)?
+        }
+    }
+}
+
+priv fn value_to_loop_source(move val: Value, strict_iterable: bool, tpl_name: Option<str>, line: u32, col: u32) -> LoopSource fails { Error } {
+    match move val {
+        .Array(xs) => .OwnedVec(move xs),
+        .Object(o) => {
+            let pairs: Vec<Value> = Vec.with_capacity<Value>(o.len())
+            let es: [ObjectEntry] = o.entries_view()
+            let i: u64 = 0u64
+            while i < es.len() {
+                let pair: Vec<Value> = [.String(es[i].key.clone()), es[i].value.clone()]
+                pairs.push(.Array(move pair))
+                i += 1u64
+            }
+            .OwnedVec(move pairs)
+        }
+        .Nil => .OwnedVec([]),
+        .State(_) => .OwnedVec([]),
+        other => {
+            if strict_iterable {
+                fail Error.at(.InvalidInput, "cannot iterate over ${other.type_name()}", tpl_name, line, col)
+            }
+            .OwnedVec([])
+        }
+    }
+}
+
+priv fn eval_u64_param(
+    expr: Expr,
+    globals: Object,
+    partials: PartialStore,
+    cfg: EvalConfig,
+    mut st: EvalState,
+    tpl_name: Option<str>,
+    line: u32,
+    col: u32,
+    pname: str,
+) -> Option<u64> needs { FilterProvider } fails { Error } {
+    let v: Value = eval_expr(expr, globals, partials, cfg, mut st, tpl_name, line, col, false)?
+    if v is .Nil { return .None }
+    let .Some(n) = value_to_int_loose(v) else {
+        fail Error.at(.InvalidArgument, "'$pname' must be an integer", tpl_name, line, col)
+    }
+    .Some(if n < 0i64 { 0u64 } else { n.to_u64() })
+}
+
+priv fn eval_optional_u64_param(
+    opt: Option<Expr>,
+    globals: Object,
+    partials: PartialStore,
+    cfg: EvalConfig,
+    mut st: EvalState,
+    tpl_name: Option<str>,
+    line: u32,
+    col: u32,
+    pname: str,
+) -> Option<u64> needs { FilterProvider } fails { Error } {
+    let .Some(expr) = opt else { return .None }
+    eval_u64_param(expr, globals, partials, cfg, mut st, tpl_name, line, col, pname)?
+}
+
+priv fn compute_slice_window(total: u64, offset: u64, limit: Option<u64>) -> (u64, u64) {
+    if offset >= total { return (total, 0u64) }
+    let avail: u64 = total - offset
+    let count: u64 = match limit {
+        .Some(lim) => if lim < avail { lim } else { avail },
+        .None => avail,
+    }
+    (offset, count)
+}
+
+priv fn eval_for(
+    var: str,
+    source: Expr,
+    source_key: str,
+    limit_expr: Option<Expr>,
+    offset_spec: OffsetSpec,
+    reversed: bool,
+    body: [Node],
+    else_body: [Node],
+    globals: Object,
+    partials: PartialStore,
+    cfg: EvalConfig,
+    mut st: EvalState,
+    mut out: std.text.Builder,
+    tpl_name: Option<str>,
+    line: u32,
+    col: u32,
+) needs { FilterProvider } fails { Error } {
+    let src: LoopSource = resolve_loop_source(source, globals, partials, cfg, mut st, tpl_name, line, col, false)?
+    let limit: Option<u64> = eval_optional_u64_param(limit_expr, globals, partials, cfg, mut st, tpl_name, line, col, "limit")?
+    let offset: u64 = match offset_spec {
+        .None => 0u64,
+        .Continue => get_for_offset(st, source_key),
+        .Expr(oe) => match eval_u64_param(oe, globals, partials, cfg, mut st, tpl_name, line, col, "offset")? {
+            .Some(n) => n,
+            .None => 0u64,
+        }
+    }
+
+    let total: u64 = match src {
+        .Range { start, end } => if end >= start { (end - start).to_u64() + 1u64 } else { 0u64 },
+        .GlobalArray { total_len, .. } => total_len,
+        .OwnedVec(xs) => xs.len(),
+    }
+
+    let (start_idx, count): (u64, u64) = compute_slice_window(total, offset, limit)
+    set_for_offset(mut st, source_key, start_idx + count)
+
+    if count == 0u64 {
+        if !else_body.is_empty() {
+            eval_nodes(else_body, globals, partials, cfg, mut st, mut out, tpl_name)?
+        }
+        return
+    }
+
+    // Push one reusable LoopFrame and update it in place per iteration!
+    let frame_idx: u64 = st.loop_stack.len()
+    let init_binding: LoopBinding = match src {
+        .Range { .. } => .RangeInt(0i64),
+        .GlobalArray { path, .. } => .GlobalArray { path: path.clone(), elem_idx: 0u64 },
+        .OwnedVec(_) => .Owned(.Nil),
+    }
+    st.loop_stack.push(LoopFrame {
+        var: var.clone(),
+        binding: move init_binding,
+        index0: 0u64,
+        length: count,
+        is_tablerow: false,
+        cols: 0u64,
+        col0: 0u64,
+        row1: 1u64,
+    })
+
+    let i: u64 = 0u64
+    let run_err: Option<Error> = .None
+    while i < count {
+        let src_i: u64 = if reversed { start_idx + (count - 1u64 - i) } else { start_idx + i }
+        st.loop_stack[frame_idx].index0 = i
+        match src {
+            .Range { start, .. } => {
+                st.loop_stack[frame_idx].binding = .RangeInt(start + src_i.to_i64())
+            }
+            .GlobalArray { .. } => {
+                if st.loop_stack[frame_idx].binding is .GlobalArray { path: _, elem_idx: _ } {
+                    // Update elem_idx in place without reallocating path!
+                    let old_path: Vec<GlobalStep> = match std.mem.replace(mut st.loop_stack[frame_idx].binding, .RangeInt(0i64)) {
+                        .GlobalArray { path, .. } => path,
+                        _ => [],
+                    }
+                    st.loop_stack[frame_idx].binding = .GlobalArray { path: move old_path, elem_idx: src_i }
+                }
+            }
+            .OwnedVec(xs) => {
+                st.loop_stack[frame_idx].binding = .Owned(xs[src_i].clone())
+            }
+        }
+
+        let res: Result<(), Error> = try {
+            tick_step(mut st, cfg, tpl_name, line, col)?
+            eval_nodes(body, globals, partials, cfg, mut st, mut out, tpl_name)?
+        }
+        if res is .Err(e) {
+            run_err = .Some(move e)
+            break
+        }
+        if st.flow == .Break {
+            st.flow = .Normal
+            break
+        }
+        if st.flow == .Continue {
+            st.flow = .Normal
+        }
+        i += 1u64
+    }
+
+    st.loop_stack.truncate(frame_idx)
+    if run_err is .Some(e) {
+        fail e
+    }
+}
+
+priv fn eval_tablerow(
+    var: str,
+    source: Expr,
+    cols_expr: Option<Expr>,
+    limit_expr: Option<Expr>,
+    offset_expr: Option<Expr>,
+    body: [Node],
+    globals: Object,
+    partials: PartialStore,
+    cfg: EvalConfig,
+    mut st: EvalState,
+    mut out: std.text.Builder,
+    tpl_name: Option<str>,
+    line: u32,
+    col: u32,
+) needs { FilterProvider } fails { Error } {
+    let src: LoopSource = resolve_loop_source(source, globals, partials, cfg, mut st, tpl_name, line, col, true)?
+    let cols_opt: Option<u64> = eval_optional_u64_param(cols_expr, globals, partials, cfg, mut st, tpl_name, line, col, "cols")?
+    let limit: Option<u64> = eval_optional_u64_param(limit_expr, globals, partials, cfg, mut st, tpl_name, line, col, "limit")?
+    let offset: u64 = match eval_optional_u64_param(offset_expr, globals, partials, cfg, mut st, tpl_name, line, col, "offset")? {
+        .Some(n) => n,
+        .None => 0u64,
+    }
+
+    let total: u64 = match src {
+        .Range { start, end } => if end >= start { (end - start).to_u64() + 1u64 } else { 0u64 },
+        .GlobalArray { total_len, .. } => total_len,
+        .OwnedVec(xs) => xs.len(),
+    }
+
+    let (start_idx, count): (u64, u64) = compute_slice_window(total, offset, limit)
+    out.push_str("<tr class=\"row1\">\n")
+    if count == 0u64 {
+        out.push_str("</tr>\n")
+        return
+    }
+
+    let cols: u64 = match cols_opt {
+        .Some(c) => if c == 0u64 { count } else { c },
+        .None => count,
+    }
+
+    let frame_idx: u64 = st.loop_stack.len()
+    let init_binding: LoopBinding = match src {
+        .Range { .. } => .RangeInt(0i64),
+        .GlobalArray { path, .. } => .GlobalArray { path: path.clone(), elem_idx: 0u64 },
+        .OwnedVec(_) => .Owned(.Nil),
+    }
+    st.loop_stack.push(LoopFrame {
+        var: var.clone(),
+        binding: move init_binding,
+        index0: 0u64,
+        length: count,
+        is_tablerow: true,
+        cols,
+        col0: 0u64,
+        row1: 1u64,
+    })
+
+    let i: u64 = 0u64
+    let run_err: Option<Error> = .None
+    while i < count {
+        let src_i: u64 = start_idx + i
+        let c0: u64 = i % cols
+        let r1: u64 = i / cols + 1u64
+        st.loop_stack[frame_idx].index0 = i
+        st.loop_stack[frame_idx].col0 = c0
+        st.loop_stack[frame_idx].row1 = r1
+        match src {
+            .Range { start, .. } => {
+                st.loop_stack[frame_idx].binding = .RangeInt(start + src_i.to_i64())
+            }
+            .GlobalArray { .. } => {
+                let old_path: Vec<GlobalStep> = match std.mem.replace(mut st.loop_stack[frame_idx].binding, .RangeInt(0i64)) {
+                    .GlobalArray { path, .. } => path,
+                    _ => [],
+                }
+                st.loop_stack[frame_idx].binding = .GlobalArray { path: move old_path, elem_idx: src_i }
+            }
+            .OwnedVec(xs) => {
+                st.loop_stack[frame_idx].binding = .Owned(xs[src_i].clone())
+            }
+        }
+
+        if c0 == 0u64 && i > 0u64 {
+            out.push_str("<tr class=\"row")
+            out.push_u64(r1)
+            out.push_str("\">")
+        }
+        out.push_str("<td class=\"col")
+        out.push_u64(c0 + 1u64)
+        out.push_str("\">")
+
+        let res: Result<(), Error> = try {
+            tick_step(mut st, cfg, tpl_name, line, col)?
+            eval_nodes(body, globals, partials, cfg, mut st, mut out, tpl_name)?
+        }
+        if res is .Err(e) {
+            run_err = .Some(move e)
+            break
+        }
+        out.push_str("</td>")
+
+        let broke: bool = st.flow == .Break
+        if st.flow == .Break || st.flow == .Continue {
+            st.flow = .Normal
+        }
+        if broke {
+            break
+        }
+        if c0 + 1u64 == cols && i + 1u64 < count {
+            out.push_str("</tr>\n")
+        }
+        i += 1u64
+    }
+
+    st.loop_stack.truncate(frame_idx)
+    if run_err is .Some(e) {
+        fail e
+    }
+    out.push_str("</tr>\n")
+}
+
+// ============================================================================
+// Partials (`include` and `render`)
+// ============================================================================
+
+priv fn implicit_partial_var_name(name: str) -> str {
+    let s: view str = name
+    // Strip trailing `.liquid`
+    if s.ends_with(".liquid") {
+        s = s[0u64..s.len() - 7u64]
+    }
+    // Take segment after last `/`
+    let bs: [u8] = s
+    let i: u64 = bs.len()
+    while i > 0u64 {
+        i -= 1u64
+        if bs[i] == '/' {
+            return s[i + 1u64..bs.len()].clone()
+        }
+    }
+    s.clone()
+}
+
+priv fn eval_include(
+    partial_expr: Expr,
+    mode: PartialMode,
+    vars: [NamedExpr],
+    globals: Object,
+    partials: PartialStore,
+    cfg: EvalConfig,
+    mut st: EvalState,
+    mut out: std.text.Builder,
+    tpl_name: Option<str>,
+    line: u32,
+    col: u32,
+) needs { FilterProvider } fails { Error } {
+    if st.depth >= cfg.limits.max_recursion_depth {
+        fail Error.at(.RecursionLimit, "partial include recursion limit exceeded", tpl_name, line, col)
+    }
+    let pname_val: Value = eval_expr(partial_expr, globals, partials, cfg, mut st, tpl_name, line, col, false)?
+    let .String(pname) = pname_val else {
+        fail Error.at(.InvalidArgument, "'include' partial name must be a string", tpl_name, line, col)
+    }
+    let .Some(ptpl) = partials.get_view(pname) else {
+        fail Error.at(.PartialNotFound, "partial '$pname' not found", tpl_name, line, col)
+    }
+
+    let base_vars: Vec<ObjectEntry> = []
+    let inc_obj: Object = Object.new()
+    let i: u64 = 0u64
+    while i < vars.len() {
+        let v: Value = eval_expr(vars[i].value, globals, partials, cfg, mut st, tpl_name, line, col, false)?
+        inc_obj.insert(vars[i].key, v.clone())
+        base_vars.push(ObjectEntry { key: vars[i].key.clone(), value: move v })
+        i += 1u64
+    }
+    if !inc_obj.is_empty() {
+        base_vars.push(ObjectEntry { key: "include", value: .Object(move inc_obj) })
+    }
+
+    st.depth += 1u64
+    let run_err: Option<Error> = .None
+    match mode {
+        .Plain => {
+            let scope_len: u64 = st.local_scopes.len()
+            st.local_scopes.push(move base_vars)
+            let r: Result<(), Error> = try {
+                eval_nodes(ptpl.nodes.view_of(), globals, partials, cfg, mut st, mut out, ptpl.name)?
+            }
+            st.local_scopes.truncate(scope_len)
+            if r is .Err(e) { run_err = .Some(move e) }
+        }
+        .With { expr, alias } => {
+            let v: Value = eval_expr(expr, globals, partials, cfg, mut st, tpl_name, line, col, false)?
+            let bind_name: str = match alias {
+                .Some(a) => a.clone(),
+                .None => implicit_partial_var_name(pname),
+            }
+            base_vars.push(ObjectEntry { key: move bind_name, value: move v })
+            let scope_len: u64 = st.local_scopes.len()
+            st.local_scopes.push(move base_vars)
+            let r: Result<(), Error> = try {
+                eval_nodes(ptpl.nodes.view_of(), globals, partials, cfg, mut st, mut out, ptpl.name)?
+            }
+            st.local_scopes.truncate(scope_len)
+            if r is .Err(e) { run_err = .Some(move e) }
+        }
+        .For { range, alias } => {
+            let src: LoopSource = resolve_loop_source(range, globals, partials, cfg, mut st, tpl_name, line, col, false)?
+            let bind_name: str = match alias {
+                .Some(a) => a.clone(),
+                .None => implicit_partial_var_name(pname),
+            }
+            let items: Vec<Value> = materialize_loop_source(move src, globals)
+            let k: u64 = 0u64
+            while k < items.len() {
+                let frame: Vec<ObjectEntry> = base_vars.clone()
+                frame.push(ObjectEntry { key: bind_name.clone(), value: items[k].clone() })
+                let scope_len: u64 = st.local_scopes.len()
+                st.local_scopes.push(move frame)
+                let r: Result<(), Error> = try {
+                    eval_nodes(ptpl.nodes.view_of(), globals, partials, cfg, mut st, mut out, ptpl.name)?
+                }
+                st.local_scopes.truncate(scope_len)
+                if r is .Err(e) {
+                    run_err = .Some(move e)
+                    break
+                }
+                k += 1u64
+            }
+        }
+    }
+    st.depth -= 1u64
+    if run_err is .Some(e) {
+        fail e
+    }
+}
+
+priv fn materialize_loop_source(move src: LoopSource, globals: Object) -> Vec<Value> {
+    match move src {
+        .Range { start, end } => {
+            if end < start { return [] }
+            let cnt: u64 = (end - start).to_u64() + 1u64
+            let out: Vec<Value> = Vec.with_capacity<Value>(cnt)
+            let i: u64 = 0u64
+            while i < cnt {
+                out.push(.Int(start + i.to_i64()))
+                i += 1u64
+            }
+            out
+        }
+        .GlobalArray { path, .. } => {
+            if walk_global_steps(globals, path.view_of()) is .Some(v) {
+                if v is .Array(xs) { return xs.clone() }
+            }
+            []
+        }
+        .OwnedVec(xs) => xs,
+    }
+}
+
+priv fn eval_render(
+    partial_expr: Expr,
+    mode: PartialMode,
+    vars: [NamedExpr],
+    globals: Object,
+    partials: PartialStore,
+    cfg: EvalConfig,
+    mut st: EvalState,
+    mut out: std.text.Builder,
+    tpl_name: Option<str>,
+    line: u32,
+    col: u32,
+) needs { FilterProvider } fails { Error } {
+    if st.depth >= cfg.limits.max_recursion_depth {
+        fail Error.at(.RecursionLimit, "partial render recursion limit exceeded", tpl_name, line, col)
+    }
+    let pname_val: Value = eval_expr(partial_expr, globals, partials, cfg, mut st, tpl_name, line, col, false)?
+    let .String(pname) = pname_val else {
+        fail Error.at(.InvalidArgument, "'render' partial name must be a string", tpl_name, line, col)
+    }
+    let .Some(ptpl) = partials.get_view(pname) else {
+        fail Error.at(.PartialNotFound, "partial '$pname' not found", tpl_name, line, col)
+    }
+
+    // Evaluate all arguments in the CALLER's scope before entering the isolated partial scope.
+    let base_obj: Object = Object.with_capacity(vars.len() + 2u64)
+    let i: u64 = 0u64
+    while i < vars.len() {
+        let v: Value = eval_expr(vars[i].value, globals, partials, cfg, mut st, tpl_name, line, col, false)?
+        base_obj.insert(vars[i].key, move v)
+        i += 1u64
+    }
+
+    match mode {
+        .Plain => {
+            let sub_st: EvalState = eval_state_new(true, st.depth + 1u64, st.steps)
+            let res: Result<(), Error> = try {
+                eval_nodes(ptpl.nodes.view_of(), base_obj, partials, cfg, mut sub_st, mut out, ptpl.name)?
+            }
+            st.steps = sub_st.steps
+            if res is .Err(e) { fail e }
+        }
+        .With { expr, alias } => {
+            let v: Value = eval_expr(expr, globals, partials, cfg, mut st, tpl_name, line, col, false)?
+            let bind_name: str = match alias {
+                .Some(a) => a.clone(),
+                .None => implicit_partial_var_name(pname),
+            }
+            base_obj.insert(bind_name, move v)
+            let sub_st: EvalState = eval_state_new(true, st.depth + 1u64, st.steps)
+            let res: Result<(), Error> = try {
+                eval_nodes(ptpl.nodes.view_of(), base_obj, partials, cfg, mut sub_st, mut out, ptpl.name)?
+            }
+            st.steps = sub_st.steps
+            if res is .Err(e) { fail e }
+        }
+        .For { range, alias } => {
+            let src: LoopSource = resolve_loop_source(range, globals, partials, cfg, mut st, tpl_name, line, col, false)?
+            let bind_name: str = match alias {
+                .Some(a) => a.clone(),
+                .None => implicit_partial_var_name(pname),
+            }
+            let items: Vec<Value> = materialize_loop_source(move src, globals)
+            let total: u64 = items.len()
+            let k: u64 = 0u64
+            while k < total {
+                let sub_st: EvalState = eval_state_new(true, st.depth + 1u64, st.steps)
+                // Expose `forloop` and the item binding in `sub_st.loop_stack` (zero cloning of base_obj!)
+                sub_st.loop_stack.push(LoopFrame {
+                    var: bind_name.clone(),
+                    binding: .Owned(items[k].clone()),
+                    index0: k,
+                    length: total,
+                    is_tablerow: false,
+                    cols: 0u64,
+                    col0: 0u64,
+                    row1: 1u64,
+                })
+                let res: Result<(), Error> = try {
+                    eval_nodes(ptpl.nodes.view_of(), base_obj, partials, cfg, mut sub_st, mut out, ptpl.name)?
+                }
+                st.steps = sub_st.steps
+                if res is .Err(e) { fail e }
+                if sub_st.flow == .Break {
+                    break
+                }
+                k += 1u64
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Expressions, Conditions, Filter Pipelines & Variable Path Resolution
+// ============================================================================
+
+priv fn eval_filter_chain(
+    chain: FilterChain,
+    globals: Object,
+    partials: PartialStore,
+    cfg: EvalConfig,
+    mut st: EvalState,
+    tpl_name: Option<str>,
+) -> Value needs { FilterProvider } fails { Error } {
+    let val: Value = eval_expr(chain.expr, globals, partials, cfg, mut st, tpl_name, chain.line, chain.col, false)?
+    let i: u64 = 0u64
+    while i < chain.filters.len() {
+        let f: view FilterExpr = chain.filters[i]
+        let eval_args: Vec<FilterArg> = Vec.with_capacity<FilterArg>(f.args.len())
+        let j: u64 = 0u64
+        while j < f.args.len() {
+            let a: view FilterArgExpr = f.args[j]
+            let av: Value = eval_expr(a.value, globals, partials, cfg, mut st, tpl_name, f.line, f.col, false)?
+            let ak: Option<str> = match a.key {
+                .Some(k) => .Some(k.clone()),
+                .None => .None,
+            }
+            eval_args.push(FilterArg { key: move ak, value: move av })
+            j += 1u64
+        }
+        // 1. Check custom FilterProvider first
+        let call: FilterCall = FilterCall {
+            name: f.name.clone(),
+            input: val.clone(),
+            args: eval_args.clone(),
+        }
+        let custom: FilterResult = FilterProvider.call_filter(call)?
+        match move custom {
+            .Handled(res) => {
+                val = move res
+            }
+            .NotFound => {
+                let builtin_res: Option<Value> = apply_builtin_filter(f.name, val, eval_args.view_of()) catch {
+                    Error { kind, detail, template_name, line, col } => {
+                        let base_err: Error = Error { kind, detail, template_name, line, col }
+                        fail base_err.with_location(tpl_name, f.line, f.col)
+                    }
+                }
+                match move builtin_res {
+                    .Some(res) => { val = move res }
+                    .None => {
+                        if cfg.strict_filters {
+                            fail Error.at(.UnknownFilter, "unknown filter '${f.name}'", tpl_name, f.line, f.col)
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    val
+}
+
+priv fn eval_cond(
+    cond: CondExpr,
+    globals: Object,
+    partials: PartialStore,
+    cfg: EvalConfig,
+    mut st: EvalState,
+    tpl_name: Option<str>,
+    line: u32,
+    col: u32,
+) -> bool needs { FilterProvider } fails { Error } {
+    match cond {
+        .Truthy(expr) => {
+            // Existence checks (`{% if foo.bar %}`) always treat missing paths as falsy (`Nil`).
+            let v: Value = eval_expr(expr, globals, partials, cfg, mut st, tpl_name, line, col, true)?
+            v.is_truthy()
+        }
+        .Compare { op, lhs, rhs } => {
+            let lv: Value = eval_expr(lhs, globals, partials, cfg, mut st, tpl_name, line, col, false)?
+            let rv: Value = eval_expr(rhs, globals, partials, cfg, mut st, tpl_name, line, col, false)?
+            eval_comp(op, lv, rv, tpl_name, line, col)?
+        }
+        .And { lhs, rhs } => {
+            if !eval_cond(lhs, globals, partials, cfg, mut st, tpl_name, line, col)? {
+                return false
+            }
+            eval_cond(rhs, globals, partials, cfg, mut st, tpl_name, line, col)?
+        }
+        .Or { lhs, rhs } => {
+            if eval_cond(lhs, globals, partials, cfg, mut st, tpl_name, line, col)? {
+                return true
+            }
+            eval_cond(rhs, globals, partials, cfg, mut st, tpl_name, line, col)?
+        }
+    }
+}
+
+priv fn eval_comp(op: CompOp, lhs: Value, rhs: Value, tpl_name: Option<str>, line: u32, col: u32) -> bool fails { Error } {
+    match op {
+        .Eq => liquid_eq(lhs, rhs),
+        .Ne => !liquid_eq(lhs, rhs),
+        .Lt => match liquid_cmp(lhs, rhs) { .Some(.Less) => true, _ => false },
+        .Le => match liquid_cmp(lhs, rhs) { .Some(.Less) | .Some(.Equal) => true, _ => false },
+        .Gt => match liquid_cmp(lhs, rhs) { .Some(.Greater) => true, _ => false },
+        .Ge => match liquid_cmp(lhs, rhs) { .Some(.Greater) | .Some(.Equal) => true, _ => false },
+        .Contains => {
+            match lhs {
+                .String(s) => {
+                    if rhs is .Nil { return false }
+                    s.contains(rhs.to_liquid_str())
+                }
+                .Array(xs) => {
+                    let i: u64 = 0u64
+                    while i < xs.len() {
+                        if liquid_eq(xs[i], rhs) { return true }
+                        i += 1u64
+                    }
+                    false
+                }
+                .Object(o) => {
+                    if rhs is .Nil { return false }
+                    o.contains(rhs.to_liquid_str())
+                }
+                .Nil => false,
+                other => fail Error.at(.InvalidInput, "'contains' not supported on ${other.type_name()}", tpl_name, line, col),
+            }
+        }
+    }
+}
+
+priv fn eval_expr(
+    expr: Expr,
+    globals: Object,
+    partials: PartialStore,
+    cfg: EvalConfig,
+    mut st: EvalState,
+    tpl_name: Option<str>,
+    line: u32,
+    col: u32,
+    allow_missing: bool,
+) -> Value needs { FilterProvider } fails { Error } {
+    match expr {
+        .Nil => .Nil,
+        .Empty => .State(.Empty),
+        .Blank => .State(.Blank),
+        .Bool(b) => .Bool(b),
+        .Int(n) => .Int(n),
+        .Float(x) => .Float(x),
+        .String(s) => .String(s.clone()),
+        .Var(vp) => eval_var_path(vp, globals, partials, cfg, mut st, tpl_name, line, col, allow_missing)?,
+        .Range { start, end } => {
+            let s: i64 = eval_range_bound(start, globals, partials, cfg, mut st, tpl_name, line, col)?
+            let e: i64 = eval_range_bound(end, globals, partials, cfg, mut st, tpl_name, line, col)?
+            if e < s { return .Array([]) }
+            let span_u: u64 = (e.to_u64()).wrapping_sub(s.to_u64())
+            if span_u >= cfg.limits.max_range_len {
+                fail Error.at(.RangeLimit, "range length exceeds max_range_len limit", tpl_name, line, col)
+            }
+            let cnt: u64 = span_u + 1u64
+            let out: Vec<Value> = Vec.with_capacity<Value>(cnt)
+            let i: u64 = 0u64
+            while i < cnt {
+                out.push(.Int(s + i.to_i64()))
+                i += 1u64
+            }
+            .Array(move out)
+        }
+    }
+}
+
+// ============================================================================
+// Zero-Copy Variable Path Lookup & Direct Loop Object Access
+// ============================================================================
+
+priv fn find_loop_var(st: EvalState, name: str) -> Option<u64> {
+    let i: u64 = st.loop_stack.len()
+    while i > 0u64 {
+        i -= 1u64
+        if st.loop_stack[i].var == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_loop_frame_by_kind(st: EvalState, want_tablerow: bool) -> Option<u64> {
+    let i: u64 = st.loop_stack.len()
+    while i > 0u64 {
+        i -= 1u64
+        if st.loop_stack[i].is_tablerow == want_tablerow {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_parent_loop_frame(st: EvalState, cur_idx: u64, want_tablerow: bool) -> Option<u64> {
+    let i: u64 = cur_idx
+    while i > 0u64 {
+        i -= 1u64
+        if st.loop_stack[i].is_tablerow == want_tablerow {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Zero-allocation property evaluation on `forloop` / `tablerowloop` / `tablerow`.
+priv fn eval_loop_object_path(st: EvalState, start_frame: u64, segs: [PathSeg], want_tablerow: bool) -> Option<Value> {
+    let cur_idx: u64 = start_frame
+    let i: u64 = 0u64
+    let n: u64 = segs.len()
+    while i < n {
+        let field: view str = match segs[i] {
+            .Field(f) => f,
+            .Index(ie) => match ie {
+                .String(k) => k,
+                _ => return .None,
+            }
+        }
+        if field == "parentloop" && !want_tablerow {
+            let .Some(pidx) = find_parent_loop_frame(st, cur_idx, false) else { return .Some(.Nil) }
+            cur_idx = pidx
+            i += 1u64
+            continue
+        }
+        if i + 1u64 != n {
+            return .Some(.Nil)
+        }
+        let fr: view LoopFrame = st.loop_stack[cur_idx]
+        let idx0: i64 = fr.index0.to_i64()
+        let len_i: i64 = fr.length.to_i64()
+        if field == "index" { return .Some(.Int(idx0 + 1i64)) }
+        if field == "index0" { return .Some(.Int(idx0)) }
+        if field == "rindex" { return .Some(.Int(len_i - idx0)) }
+        if field == "rindex0" { return .Some(.Int(len_i - idx0 - 1i64)) }
+        if field == "first" { return .Some(.Bool(fr.index0 == 0u64)) }
+        if field == "last" { return .Some(.Bool(fr.index0 + 1u64 == fr.length)) }
+        if field == "length" { return .Some(.Int(len_i)) }
+        if want_tablerow {
+            if field == "col" { return .Some(.Int(fr.col0.to_i64() + 1i64)) }
+            if field == "col0" { return .Some(.Int(fr.col0.to_i64())) }
+            if field == "col_first" { return .Some(.Bool(fr.col0 == 0u64)) }
+            if field == "col_last" { return .Some(.Bool(fr.col0 + 1u64 == fr.cols || fr.index0 + 1u64 == fr.length)) }
+            if field == "row" { return .Some(.Int(fr.row1.to_i64())) }
+        }
+        return .Some(.Nil)
+    }
+    // Materialize full loop object only when accessed without trailing property (e.g. `{{ forloop }}`)
+    let fr: view LoopFrame = st.loop_stack[cur_idx]
+    let obj: Object = Object.with_capacity(10u64)
+    let idx0: i64 = fr.index0.to_i64()
+    let len_i: i64 = fr.length.to_i64()
+    obj.insert("length", .Int(len_i))
+    obj.insert("index", .Int(idx0 + 1i64))
+    obj.insert("index0", .Int(idx0))
+    obj.insert("rindex", .Int(len_i - idx0))
+    obj.insert("rindex0", .Int(len_i - idx0 - 1i64))
+    obj.insert("first", .Bool(fr.index0 == 0u64))
+    obj.insert("last", .Bool(fr.index0 + 1u64 == fr.length))
+    if want_tablerow {
+        obj.insert("col", .Int(fr.col0.to_i64() + 1i64))
+        obj.insert("col0", .Int(fr.col0.to_i64()))
+        obj.insert("col_first", .Bool(fr.col0 == 0u64))
+        obj.insert("col_last", .Bool(fr.col0 + 1u64 == fr.cols || fr.index0 + 1u64 == fr.length))
+        obj.insert("row", .Int(fr.row1.to_i64()))
+    }
+    .Some(.Object(move obj))
+}
+
+/// Fast-path direct output for `{{ var.path }}` with no filters:
+/// avoids cloning large strings/arrays/objects from `globals` or `LoopFrame`!
+priv fn try_push_var_path_direct(
+    vp: VarPath,
+    globals: Object,
+    st: EvalState,
+    mut out: std.text.Builder,
+) -> bool {
+    // Special fast path for `forloop.*` / `tablerowloop.*`
+    if vp.root == "forloop" {
+        if find_loop_frame_by_kind(st, false) is .Some(fi) {
+            if eval_loop_object_path(st, fi, vp.segs.view_of(), false) is .Some(v) {
+                push_value_rendered(mut out, v)
+                return true
+            }
+        }
+    } else if vp.root == "tablerowloop" || vp.root == "tablerow" {
+        if find_loop_frame_by_kind(st, true) is .Some(fi) {
+            if eval_loop_object_path(st, fi, vp.segs.view_of(), true) is .Some(v) {
+                push_value_rendered(mut out, v)
+                return true
+            }
+        }
+    }
+
+    // Only handle all-static-field paths on direct view fast-path; complex dynamic index falls back cleanly.
+    let s_i: u64 = 0u64
+    while s_i < vp.segs.len() {
+        if !(vp.segs[s_i] is .Field(_)) {
+            return false
+        }
+        s_i += 1u64
+    }
+
+    // Check active loop variable first
+    if find_loop_var(st, vp.root) is .Some(fi) {
+        match st.loop_stack[fi].binding {
+            .RangeInt(n) => {
+                if vp.segs.is_empty() {
+                    out.push_i64(n)
+                    return true
+                }
+                return false
+            }
+            .GlobalArray { path, elem_idx } => {
+                if walk_global_steps(globals, path.view_of()) is .Some(arr_v) {
+                    if arr_v.at_view(elem_idx) is .Some(elem_v) {
+                        return try_walk_fields_and_push(elem_v, vp.segs.view_of(), mut out)
+                    }
+                }
+                return false
+            }
+            .Owned(ov) => {
+                return try_walk_fields_and_push(ov, vp.segs.view_of(), mut out)
+            }
+        }
+    }
+
+    // Check local_scopes -> assigns -> immutable globals
+    if get_local_view(st, vp.root) is .Some(lv) {
+        return try_walk_fields_and_push(lv, vp.segs.view_of(), mut out)
+    }
+    if get_assign_view(st, vp.root) is .Some(av) {
+        return try_walk_fields_and_push(av, vp.segs.view_of(), mut out)
+    }
+    if globals.get_view(vp.root) is .Some(gv) {
+        return try_walk_fields_and_push(gv, vp.segs.view_of(), mut out)
+    }
+    false
+}
+
+priv fn try_walk_fields_and_push(root: view Value, segs: [PathSeg], mut out: std.text.Builder) -> bool {
+    let cur: view Value = root
+    let i: u64 = 0u64
+    while i < segs.len() {
+        let .Field(f) = segs[i] else { return false }
+        if cur.get_view(f) is .Some(next) {
+            cur = next
+        } else {
+            // Could be virtual property (.size, .first, .last) or missing key: let full path handle it
+            return false
+        }
+        i += 1u64
+    }
+    push_value_rendered(mut out, cur)
+    true
+}
+
+priv fn eval_var_path(
+    vp: VarPath,
+    globals: Object,
+    partials: PartialStore,
+    cfg: EvalConfig,
+    mut st: EvalState,
+    tpl_name: Option<str>,
+    line: u32,
+    col: u32,
+    allow_missing: bool,
+) -> Value needs { FilterProvider } fails { Error } {
+    // 1. Special loop metadata objects
+    if vp.root == "forloop" {
+        if find_loop_frame_by_kind(st, false) is .Some(fi) {
+            if eval_loop_object_path(st, fi, vp.segs.view_of(), false) is .Some(v) {
+                return v
+            }
+        }
+    } else if vp.root == "tablerowloop" || vp.root == "tablerow" {
+        if find_loop_frame_by_kind(st, true) is .Some(fi) {
+            if eval_loop_object_path(st, fi, vp.segs.view_of(), true) is .Some(v) {
+                return v
+            }
+        }
+    }
+
+    // 2. Resolve root value from loop_stack -> local_scopes -> assigns -> globals -> counters
+    let all_static_fields: bool = has_only_static_fields(vp.segs.view_of())
+    let found_root: Option<Value> = if find_loop_var(st, vp.root) is .Some(fi) {
+        match st.loop_stack[fi].binding {
+            .RangeInt(n) => .Some(.Int(n)),
+            .GlobalArray { path, elem_idx } => {
+                if walk_global_steps(globals, path.view_of()) is .Some(arr_v) {
+                    if arr_v.at_view(elem_idx) is .Some(elem_v) {
+                        if all_static_fields {
+                            return walk_static_fields_from_view(elem_v, vp.segs.view_of(), cfg, tpl_name, line, col, allow_missing)?
+                        }
+                        .Some(elem_v.to_owned())
+                    } else {
+                        .Some(.Nil)
+                    }
+                } else {
+                    .Some(.Nil)
+                }
+            }
+            .Owned(ov) => {
+                if all_static_fields {
+                    return walk_static_fields_from_view(ov, vp.segs.view_of(), cfg, tpl_name, line, col, allow_missing)?
+                }
+                .Some(ov.clone())
+            }
+        }
+    } else if get_local_view(st, vp.root) is .Some(lv) {
+        if all_static_fields {
+            return walk_static_fields_from_view(lv, vp.segs.view_of(), cfg, tpl_name, line, col, allow_missing)?
+        }
+        .Some(lv.to_owned())
+    } else if get_assign_view(st, vp.root) is .Some(av) {
+        if all_static_fields {
+            return walk_static_fields_from_view(av, vp.segs.view_of(), cfg, tpl_name, line, col, allow_missing)?
+        }
+        .Some(av.to_owned())
+    } else if globals.get_view(vp.root) is .Some(gv) {
+        if all_static_fields {
+            return walk_static_fields_from_view(gv, vp.segs.view_of(), cfg, tpl_name, line, col, allow_missing)?
+        }
+        .Some(gv.to_owned())
+    } else if get_counter(st, vp.root) is .Some(cnt) {
+        .Some(.Int(cnt))
+    } else {
+        .None
+    }
+
+    let .Some(root_val) = found_root else {
+        if cfg.strict_variables && !allow_missing {
+            fail Error.at(.UnknownVariable, "unknown variable '${vp.root}'", tpl_name, line, col)
+        }
+        return .Nil
+    }
+    walk_path_owned(move root_val, vp.segs.view_of(), globals, partials, cfg, mut st, tpl_name, line, col, allow_missing)?
+}
+
+priv fn has_only_static_fields(segs: [PathSeg]) -> bool {
+    let i: u64 = 0u64
+    while i < segs.len() {
+        if !(segs[i] is .Field(_)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn walk_static_fields_from_view(
+    root: view Value,
+    segs: [PathSeg],
+    cfg: EvalConfig,
+    tpl_name: Option<str>,
+    line: u32,
+    col: u32,
+    allow_missing: bool,
+) -> Value fails { Error } {
+    if segs.is_empty() {
+        return root.to_owned()
+    }
+    let cur: view Value = root
+    let i: u64 = 0u64
+    while i < segs.len() {
+        let .Field(f) = segs[i] else { return .Nil }
+        if cur.get_view(f) is .Some(next) {
+            cur = next
+            i += 1u64
+            continue
+        }
+        let stepped: Option<Value> = step_virtual_or_missing_field(cur, f)
+        match move stepped {
+            .Some(val) => {
+                return walk_static_fields_owned(move val, segs[i + 1u64..segs.len()], cfg, tpl_name, line, col, allow_missing)?
+            }
+            .None => {
+                if cfg.strict_variables && !allow_missing {
+                    fail Error.at(.UnknownVariable, "unknown property '$f'", tpl_name, line, col)
+                }
+                return .Nil
+            }
+        }
+    }
+    cur.to_owned()
+}
+
+priv fn walk_static_fields_owned(
+    move init_val: Value,
+    segs: [PathSeg],
+    cfg: EvalConfig,
+    tpl_name: Option<str>,
+    line: u32,
+    col: u32,
+    allow_missing: bool,
+) -> Value fails { Error } {
+    let cur: Value = move init_val
+    let i: u64 = 0u64
+    while i < segs.len() {
+        let .Field(f) = segs[i] else { return .Nil }
+        match step_field_owned(cur, f) {
+            .Some(next) => { cur = move next }
+            .None => {
+                if cfg.strict_variables && !allow_missing {
+                    fail Error.at(.UnknownVariable, "unknown property '$f'", tpl_name, line, col)
+                }
+                return .Nil
+            }
+        }
+        i += 1u64
+    }
+    cur
+}
+
+/// Evaluate dynamic index expressions up front so we don't mix mutable `st` with live views into `st`.
+priv enum EvalSeg {
+    Field(str)
+    IntIdx(i64)
+    StrKey(str)
+    Invalid
+}
+
+priv fn eval_path_segs(
+    segs: [PathSeg],
+    globals: Object,
+    partials: PartialStore,
+    cfg: EvalConfig,
+    mut st: EvalState,
+    tpl_name: Option<str>,
+    line: u32,
+    col: u32,
+) -> Vec<EvalSeg> needs { FilterProvider } fails { Error } {
+    let out: Vec<EvalSeg> = Vec.with_capacity<EvalSeg>(segs.len())
+    let i: u64 = 0u64
+    while i < segs.len() {
+        match segs[i] {
+            .Field(f) => out.push(.Field(f.clone())),
+            .Index(ie) => {
+                let iv: Value = eval_expr(ie, globals, partials, cfg, mut st, tpl_name, line, col, false)?
+                match iv {
+                    .Int(n) => out.push(.IntIdx(n)),
+                    .String(k) => out.push(.StrKey(move k)),
+                    .Float(x) => out.push(.IntIdx(x.to_i64())),
+                    _ => out.push(.Invalid),
+                }
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn walk_path_owned(
+    move cur_val: Value,
+    segs: [PathSeg],
+    globals: Object,
+    partials: PartialStore,
+    cfg: EvalConfig,
+    mut st: EvalState,
+    tpl_name: Option<str>,
+    line: u32,
+    col: u32,
+    allow_missing: bool,
+) -> Value needs { FilterProvider } fails { Error } {
+    if segs.is_empty() { return cur_val }
+    let esegs: Vec<EvalSeg> = eval_path_segs(segs, globals, partials, cfg, mut st, tpl_name, line, col)?
+    let cur: Value = move cur_val
+    let i: u64 = 0u64
+    while i < esegs.len() {
+        let next_opt: Option<Value> = match esegs[i] {
+            .Field(f) => step_field_owned(cur, f),
+            .StrKey(k) => step_field_owned(cur, k),
+            .IntIdx(idx) => step_index_owned(cur, idx),
+            .Invalid => .None,
+        }
+        match move next_opt {
+            .Some(v) => { cur = move v }
+            .None => {
+                if cfg.strict_variables && !allow_missing {
+                    fail Error.at(.UnknownVariable, "unknown property or index", tpl_name, line, col)
+                }
+                return .Nil
+            }
+        }
+        i += 1u64
+    }
+    cur
+}
+
+priv fn step_virtual_or_missing_field(cur: view Value, f: str) -> Option<Value> {
+    match cur {
+        .Array(xs) => {
+            if f == "first" {
+                return .Some(if xs.len() > 0u64 { xs[0u64].clone() } else { .Nil })
+            }
+            if f == "last" {
+                return .Some(if xs.len() > 0u64 { xs[xs.len() - 1u64].clone() } else { .Nil })
+            }
+            if f == "size" {
+                return .Some(.Int(xs.len().to_i64()))
+            }
+            if f == "empty?" {
+                return .Some(.Bool(xs.is_empty()))
+            }
+            .None
+        }
+        .Object(o) => {
+            if f == "size" {
+                return .Some(.Int(o.len().to_i64()))
+            }
+            if f == "first" {
+                let es: [ObjectEntry] = o.entries_view()
+                if es.len() > 0u64 {
+                    let pair: Vec<Value> = [.String(es[0u64].key.clone()), es[0u64].value.clone()]
+                    return .Some(.Array(move pair))
+                }
+                return .Some(.Nil)
+            }
+            if f == "empty?" {
+                return .Some(.Bool(o.is_empty()))
+            }
+            .None
+        }
+        .String(s) => {
+            if f == "size" {
+                return .Some(.Int(std.text.char_count(s).to_i64()))
+            }
+            if f == "empty?" {
+                return .Some(.Bool(s.is_empty()))
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn step_field_owned(cur: Value, f: str) -> Option<Value> {
+    if cur.get_view(f) is .Some(v) {
+        return .Some(v.to_owned())
+    }
+    step_virtual_or_missing_field(cur, f)
+}
+
+priv fn step_index_owned(cur: Value, idx: i64) -> Option<Value> {
+    match cur {
+        .Array(xs) => {
+            let len_i: i64 = xs.len().to_i64()
+            let pos: i64 = if idx < 0i64 { len_i + idx } else { idx }
+            if pos >= 0i64 && pos < len_i {
+                .Some(xs[pos.to_u64()].clone())
+            } else {
+                .Some(.Nil)
+            }
+        }
+        .Object(o) => {
+            let tmp: str = ""
+            std.text.push_i64(mut tmp, idx)
+            if o.get_view(tmp) is .Some(v) {
+                .Some(v.to_owned())
+            } else {
+                .None
+            }
+        }
+        _ => .None,
+    }
+}

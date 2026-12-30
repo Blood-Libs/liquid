@@ -1,0 +1,8 @@
+/// `liquid`: pure-Blood Shopify / Jekyll Liquid template engine ported from Rust's `cobalt-org/liquid-rust`.
+/// `caps: []`, zero `unsafe`, zero external dependencies, compatible with native LLVM and `wasm32-unknown-unknown`.
+Package {
+    name: "liquid"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

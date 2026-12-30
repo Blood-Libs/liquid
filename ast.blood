@@ -1,0 +1,249 @@
+/// Compiled AST types for Liquid templates, expressions, conditions, filters, and tags.
+namespace liquid
+
+/// A single navigation segment in a variable path (`a.b[0]["c"][idx]`).
+pub enum PathSeg {
+    /// Named property lookup (`.foo`, `.first`, `.last`, `.size`).
+    Field(str)
+    /// Dynamic index or key expression (`[0]`, `[-1]`, `["key"]`, `[i]`).
+    Index(Expr)
+}
+
+/// Variable lookup path starting from a root identifier.
+pub struct VarPath {
+    pub root: str
+    pub segs: Vec<PathSeg>
+}
+
+/// Value expression (literals, variable paths, and ranges `(start..end)`).
+pub enum Expr {
+    Nil
+    Empty
+    Blank
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    String(str)
+    Var(VarPath)
+    Range {
+        start: Expr
+        end: Expr
+    }
+}
+
+/// Single positional (`key: .None`) or keyword (`key: .Some(k)`) filter argument expression.
+pub struct FilterArgExpr {
+    pub key: Option<str> = .None
+    pub value: Expr
+}
+
+/// One filter application in a pipeline (`| name: arg1, k: arg2`).
+pub struct FilterExpr {
+    pub name: str
+    pub args: Vec<FilterArgExpr>
+    pub line: u32 = 1u32
+    pub col: u32 = 1u32
+}
+
+/// Output or assignment expression with optional filter chain (`expr | f1: a | f2`).
+pub struct FilterChain {
+    pub expr: Expr
+    pub filters: Vec<FilterExpr>
+    pub line: u32 = 1u32
+    pub col: u32 = 1u32
+}
+
+/// Binary comparison operator inside `if`, `elsif`, and `unless` conditions.
+@derive(Copy, Eq, Show)
+pub enum CompOp {
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    Contains
+}
+
+/// Boolean condition tree (parsed right-to-left for `and` / `or` per Shopify Liquid spec).
+pub enum CondExpr {
+    Truthy(Expr)
+    Compare {
+        op: CompOp
+        lhs: Expr
+        rhs: Expr
+    }
+    And {
+        lhs: CondExpr
+        rhs: CondExpr
+    }
+    Or {
+        lhs: CondExpr
+        rhs: CondExpr
+    }
+}
+
+/// `if` / `elsif` branch pair.
+pub struct IfBranch {
+    pub cond: CondExpr
+    pub body: Vec<Node>
+}
+
+/// `when` branch inside `case` (`when v1, v2 or v3`).
+pub struct WhenBranch {
+    pub values: Vec<Expr>
+    pub body: Vec<Node>
+}
+
+/// `offset:` specification on `{% for %}` (`offset: 2` or `offset: continue`).
+pub enum OffsetSpec {
+    None
+    Expr(Expr)
+    Continue
+}
+
+/// Named key-value binding passed to `include` or `render` (`key: expr`).
+pub struct NamedExpr {
+    pub key: str
+    pub value: Expr
+}
+
+/// Invocation mode for `{% render %}` and `{% include %}`.
+pub enum PartialMode {
+    /// Simple render/include with optional named arguments.
+    Plain
+    /// `with expr [as alias]`
+    With {
+        expr: Expr
+        alias: Option<str>
+    }
+    /// `for expr [as alias]`
+    For {
+        range: Expr
+        alias: Option<str>
+    }
+}
+
+/// AST statement node inside a compiled Liquid template.
+pub enum Node {
+    Text(str)
+    Output(FilterChain)
+    If {
+        branches: Vec<IfBranch>
+        else_body: Vec<Node>
+        line: u32
+        col: u32
+    }
+    Unless {
+        cond: CondExpr
+        body: Vec<Node>
+        else_body: Vec<Node>
+        line: u32
+        col: u32
+    }
+    Case {
+        target: Expr
+        whens: Vec<WhenBranch>
+        else_body: Vec<Node>
+        line: u32
+        col: u32
+    }
+    For {
+        var: str
+        source: Expr
+        source_key: str
+        limit: Option<Expr>
+        offset: OffsetSpec
+        reversed: bool
+        body: Vec<Node>
+        else_body: Vec<Node>
+        line: u32
+        col: u32
+    }
+    TableRow {
+        var: str
+        source: Expr
+        cols: Option<Expr>
+        limit: Option<Expr>
+        offset: Option<Expr>
+        body: Vec<Node>
+        line: u32
+        col: u32
+    }
+    Assign {
+        name: str
+        value: FilterChain
+        line: u32
+        col: u32
+    }
+    Capture {
+        name: str
+        body: Vec<Node>
+        line: u32
+        col: u32
+    }
+    Increment {
+        name: str
+        line: u32
+        col: u32
+    }
+    Decrement {
+        name: str
+        line: u32
+        col: u32
+    }
+    Cycle {
+        group: Option<Expr>
+        default_key: str
+        values: Vec<Expr>
+        line: u32
+        col: u32
+    }
+    Break {
+        line: u32
+        col: u32
+    }
+    Continue {
+        line: u32
+        col: u32
+    }
+    IfChanged {
+        body: Vec<Node>
+        line: u32
+        col: u32
+    }
+    Include {
+        partial: Expr
+        mode: PartialMode
+        vars: Vec<NamedExpr>
+        line: u32
+        col: u32
+    }
+    Render {
+        partial: Expr
+        mode: PartialMode
+        vars: Vec<NamedExpr>
+        line: u32
+        col: u32
+    }
+}
+
+/// Pre-compiled Liquid template AST. Borrowed zero-copy via `view` on every `render` call.
+pub struct Template {
+    priv nodes: Vec<Node>
+    priv name: Option<str>
+    priv source_len: u64
+}
+
+/// Return the optional template name attached to `t`.
+pub fn Template.name(t: Template) -> Option<view str> {
+    match t.name {
+        .Some(n) => .Some(n),
+        .None => .None,
+    }
+}
+
+/// Return the number of top-level AST nodes in `t`.
+pub fn Template.node_count(t: Template) -> u64 {
+    t.nodes.len()
+}

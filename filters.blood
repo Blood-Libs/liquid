@@ -1,0 +1,1877 @@
+/// Standard Shopify / Jekyll Liquid filter library (~45 filters),
+/// fast-path HTML escaping, and pure strftime date parsing/formatting (`caps: []`, zero OS clock).
+namespace liquid
+
+/// Apply a built-in Liquid filter by name. Returns `.Some(result)` if `name` is a built-in
+/// standard filter, or `.None` if unknown (so caller can report `UnknownFilter` or pass through).
+pub fn apply_builtin_filter(name: str, input: Value, args: [FilterArg]) -> Option<Value> fails { Error } {
+    // Fast first-byte dispatch to minimize string comparisons in hot filter pipelines.
+    if name.is_empty() { return .None }
+    let b0: u8 = name.byte(0u64)
+    if b0 == 'a' {
+        if name == "append" { return .Some(filter_append(input, args)?) }
+        if name == "abs" { return .Some(filter_abs(input, args)?) }
+        if name == "at_least" { return .Some(filter_at_least(input, args)?) }
+        if name == "at_most" { return .Some(filter_at_most(input, args)?) }
+    } else if b0 == 'c' {
+        if name == "capitalize" { return .Some(filter_capitalize(input, args)?) }
+        if name == "ceil" { return .Some(filter_ceil(input, args)?) }
+        if name == "compact" { return .Some(filter_compact(input, args)?) }
+        if name == "concat" { return .Some(filter_concat(input, args)?) }
+    } else if b0 == 'd' {
+        if name == "downcase" { return .Some(filter_downcase(input, args)?) }
+        if name == "divided_by" { return .Some(filter_divided_by(input, args)?) }
+        if name == "default" { return .Some(filter_default(input, args)?) }
+        if name == "date" { return .Some(filter_date(input, args)?) }
+    } else if b0 == 'e' {
+        if name == "escape" { return .Some(filter_escape(input, args)?) }
+        if name == "escape_once" { return .Some(filter_escape_once(input, args)?) }
+    } else if b0 == 'f' {
+        if name == "first" { return .Some(filter_first(input, args)?) }
+        if name == "floor" { return .Some(filter_floor(input, args)?) }
+    } else if b0 == 'h' {
+        if name == "h" { return .Some(filter_escape(input, args)?) }
+    } else if b0 == 'j' {
+        if name == "join" { return .Some(filter_join(input, args)?) }
+    } else if b0 == 'l' {
+        if name == "lstrip" { return .Some(filter_lstrip(input, args)?) }
+        if name == "last" { return .Some(filter_last(input, args)?) }
+    } else if b0 == 'm' {
+        if name == "map" { return .Some(filter_map(input, args)?) }
+        if name == "minus" { return .Some(filter_minus(input, args)?) }
+        if name == "modulo" { return .Some(filter_modulo(input, args)?) }
+    } else if b0 == 'n' {
+        if name == "newline_to_br" { return .Some(filter_newline_to_br(input, args)?) }
+    } else if b0 == 'p' {
+        if name == "prepend" { return .Some(filter_prepend(input, args)?) }
+        if name == "plus" { return .Some(filter_plus(input, args)?) }
+    } else if b0 == 'r' {
+        if name == "rstrip" { return .Some(filter_rstrip(input, args)?) }
+        if name == "remove" { return .Some(filter_remove(input, args)?) }
+        if name == "remove_first" { return .Some(filter_remove_first(input, args)?) }
+        if name == "remove_last" { return .Some(filter_remove_last(input, args)?) }
+        if name == "replace" { return .Some(filter_replace(input, args)?) }
+        if name == "replace_first" { return .Some(filter_replace_first(input, args)?) }
+        if name == "replace_last" { return .Some(filter_replace_last(input, args)?) }
+        if name == "reverse" { return .Some(filter_reverse(input, args)?) }
+        if name == "round" { return .Some(filter_round(input, args)?) }
+    } else if b0 == 's' {
+        if name == "strip" { return .Some(filter_strip(input, args)?) }
+        if name == "strip_html" { return .Some(filter_strip_html(input, args)?) }
+        if name == "strip_newlines" { return .Some(filter_strip_newlines(input, args)?) }
+        if name == "slice" { return .Some(filter_slice(input, args)?) }
+        if name == "split" { return .Some(filter_split(input, args)?) }
+        if name == "size" { return .Some(filter_size(input, args)?) }
+        if name == "sort" { return .Some(filter_sort(input, args)?) }
+        if name == "sort_natural" { return .Some(filter_sort_natural(input, args)?) }
+    } else if b0 == 't' {
+        if name == "truncate" { return .Some(filter_truncate(input, args)?) }
+        if name == "truncatewords" { return .Some(filter_truncatewords(input, args)?) }
+        if name == "times" { return .Some(filter_times(input, args)?) }
+    } else if b0 == 'u' {
+        if name == "upcase" { return .Some(filter_upcase(input, args)?) }
+        if name == "url_encode" { return .Some(filter_url_encode(input, args)?) }
+        if name == "url_decode" { return .Some(filter_url_decode(input, args)?) }
+        if name == "uniq" { return .Some(filter_uniq(input, args)?) }
+    } else if b0 == 'w' {
+        if name == "where" { return .Some(filter_where(input, args)?) }
+    }
+    .None
+}
+
+// ============================================================================
+// Argument Validation Helpers
+// ============================================================================
+
+priv fn check_no_args(fname: str, args: [FilterArg]) fails { Error } {
+    if args.len() > 0u64 {
+        fail Error.new(.InvalidArgument, "'$fname' takes no arguments")
+    }
+}
+
+priv fn expect_pos_arg(fname: str, args: [FilterArg], idx: u64) -> view Value fails { Error } {
+    if idx >= args.len() {
+        fail Error.new(.InvalidArgument, "'$fname' missing required argument")
+    }
+    args[idx].value
+}
+
+priv fn check_max_args(fname: str, args: [FilterArg], max_n: u64) fails { Error } {
+    if args.len() > max_n {
+        fail Error.new(.InvalidArgument, "'$fname' received too many arguments")
+    }
+}
+
+// ============================================================================
+// Fast-Path HTML Escaping (`escape`, `h`, `escape_once`, `strip_html`, `newline_to_br`)
+// ============================================================================
+
+/// Fast ASCII range check: `'&'` (38), `'\''` (39), `'"'` (34), `'<'` (60), `'>'` (62) all lie in `[34, 62]`.
+@inline
+@overflow(wrap)
+priv fn maybe_liquid_html_escape(b: u8) -> bool {
+    (b - 34u8) <= 28u8
+}
+
+@inline
+priv fn find_first_escape_byte(s: str) -> u64 {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bs[i]
+        if maybe_liquid_html_escape(b) {
+            if b == '<' || b == '>' || b == '&' || b == '"' || b == '\'' {
+                return i
+            }
+        }
+        i += 1u64
+    }
+    n
+}
+
+@inline
+priv fn liquid_escape_entity(b: u8) -> view str {
+    if b == '<' { "&lt;" }
+    else if b == '>' { "&gt;" }
+    else if b == '&' { "&amp;" }
+    else if b == '"' { "&quot;" }
+    else if b == '\'' { "&#39;" }
+    else { "" }
+}
+
+/// Escape HTML entities in `s` (`<`, `>`, `&`, `"`, `'`).
+/// Zero-copy fast path: returns `s.clone()` without allocating a builder when clean.
+pub fn escape_html(s: str) -> str {
+    let first: u64 = find_first_escape_byte(s)
+    let n: u64 = s.len()
+    if first == n {
+        return s.clone()
+    }
+    let out = std.text.Builder.with_capacity(n + (n >> 3u64) + 8u64)
+    push_escape_html_from(mut out, s, first)
+    out.finish()
+}
+
+/// Append HTML-escaped `s` into `out` with zero heap allocation when clean.
+pub fn push_escape_html(mut out: std.text.Builder, s: str) {
+    let first: u64 = find_first_escape_byte(s)
+    if first == s.len() {
+        out.push_str(s)
+        return
+    }
+    push_escape_html_from(mut out, s, first)
+}
+
+priv fn push_escape_html_from(mut out: std.text.Builder, s: str, first: u64) {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let start: u64 = 0u64
+    let i: u64 = first
+    while i < n {
+        let b: u8 = bs[i]
+        if maybe_liquid_html_escape(b) {
+            let rep: view str = liquid_escape_entity(b)
+            if !rep.is_empty() {
+                if start < i {
+                    out.push_str(s[start..i])
+                }
+                out.push_str(rep)
+                start = i + 1u64
+            }
+        }
+        i += 1u64
+    }
+    if start == 0u64 {
+        out.push_str(s)
+    } else if start < n {
+        out.push_str(s[start..n])
+    }
+}
+
+/// Return byte length of an already-escaped entity suffix after `&` (`lt;`, `gt;`, `amp;`, `quot;`, `#39;`), or `0`.
+priv fn escaped_entity_suffix_len(bs: [u8], pos: u64) -> u64 {
+    let rem: u64 = bs.len() - pos
+    if rem >= 3u64 && bs[pos + 2u64] == ';' {
+        if (bs[pos] == 'l' || bs[pos] == 'g') && bs[pos + 1u64] == 't' {
+            return 3u64
+        }
+    }
+    if rem >= 4u64 && bs[pos + 3u64] == ';' {
+        if bs[pos] == 'a' && bs[pos + 1u64] == 'm' && bs[pos + 2u64] == 'p' {
+            return 4u64
+        }
+        if bs[pos] == '#' && bs[pos + 1u64] == '3' && bs[pos + 2u64] == '9' {
+            return 4u64
+        }
+    }
+    if rem >= 5u64 && bs[pos + 4u64] == ';' {
+        if bs[pos] == 'q' && bs[pos + 1u64] == 'u' && bs[pos + 2u64] == 'o' && bs[pos + 3u64] == 't' {
+            return 5u64
+        }
+    }
+    0u64
+}
+
+/// Escape HTML entities without double-escaping existing `&lt;`, `&gt;`, `&amp;`, `&quot;`, `&#39;`.
+pub fn escape_html_once(s: str) -> str {
+    let first: u64 = find_first_escape_byte(s)
+    let n: u64 = s.len()
+    if first == n {
+        return s.clone()
+    }
+    let bs: [u8] = s
+    let out = std.text.Builder.with_capacity(n + (n >> 3u64) + 8u64)
+    let start: u64 = 0u64
+    let i: u64 = first
+    while i < n {
+        let b: u8 = bs[i]
+        if maybe_liquid_html_escape(b) {
+            if b == '&' {
+                let skip: u64 = escaped_entity_suffix_len(bs, i + 1u64)
+                if skip > 0u64 {
+                    i += 1u64 + skip
+                    continue
+                }
+                if start < i { out.push_str(s[start..i]) }
+                out.push_str("&amp;")
+                start = i + 1u64
+            } else {
+                let rep: view str = liquid_escape_entity(b)
+                if !rep.is_empty() {
+                    if start < i { out.push_str(s[start..i]) }
+                    out.push_str(rep)
+                    start = i + 1u64
+                }
+            }
+        }
+        i += 1u64
+    }
+    if start == 0u64 {
+        return s.clone()
+    }
+    if start < n {
+        out.push_str(s[start..n])
+    }
+    out.finish()
+}
+
+priv fn filter_escape(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_no_args("escape", args)?
+    if input is .Nil { return .Nil }
+    let s: str = input.to_liquid_str()
+    .String(escape_html(s))
+}
+
+priv fn filter_escape_once(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_no_args("escape_once", args)?
+    if input is .Nil { return .Nil }
+    let s: str = input.to_liquid_str()
+    .String(escape_html_once(s))
+}
+
+priv fn starts_with_ci_bytes(bs: [u8], pos: u64, lit: str) -> bool {
+    let lbs: [u8] = lit
+    let m: u64 = lbs.len()
+    if pos + m > bs.len() { return false }
+    let k: u64 = 0u64
+    while k < m {
+        if std.text.ascii_lower(bs[pos + k]) != std.text.ascii_lower(lbs[k]) {
+            return false
+        }
+        k += 1u64
+    }
+    true
+}
+
+priv fn find_ci_bytes(bs: [u8], start: u64, lit: str) -> Option<u64> {
+    let lbs: [u8] = lit
+    let m: u64 = lbs.len()
+    let n: u64 = bs.len()
+    if m == 0u64 || start + m > n { return .None }
+    let lim: u64 = n - m
+    let i: u64 = start
+    while i <= lim {
+        if starts_with_ci_bytes(bs, i, lit) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Remove `<script>...</script>`, `<style>...</style>`, `<!--...-->`, and `<...>` tags.
+priv fn filter_strip_html(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_no_args("strip_html", args)?
+    let s: str = input.to_liquid_str()
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let out = std.text.Builder.with_capacity(n)
+    let i: u64 = 0u64
+    let seg_start: u64 = 0u64
+    while i < n {
+        if bs[i] == '<' {
+            if starts_with_ci_bytes(bs, i, "<script") {
+                if find_ci_bytes(bs, i + 7u64, "</script>") is .Some(end_pos) {
+                    if seg_start < i { out.push_str(s[seg_start..i]) }
+                    i = end_pos + 9u64
+                    seg_start = i
+                    continue
+                }
+            } else if starts_with_ci_bytes(bs, i, "<style") {
+                if find_ci_bytes(bs, i + 6u64, "</style>") is .Some(end_pos) {
+                    if seg_start < i { out.push_str(s[seg_start..i]) }
+                    i = end_pos + 8u64
+                    seg_start = i
+                    continue
+                }
+            } else if starts_with_ci_bytes(bs, i, "<!--") {
+                if find_ci_bytes(bs, i + 4u64, "-->") is .Some(end_pos) {
+                    if seg_start < i { out.push_str(s[seg_start..i]) }
+                    i = end_pos + 3u64
+                    seg_start = i
+                    continue
+                }
+            }
+            // Generic HTML tag `<...>`
+            let close: u64 = i + 1u64
+            while close < n && bs[close] != '>' {
+                close += 1u64
+            }
+            if close < n {
+                if seg_start < i { out.push_str(s[seg_start..i]) }
+                i = close + 1u64
+                seg_start = i
+                continue
+            }
+        }
+        i += 1u64
+    }
+    if seg_start == 0u64 {
+        return .String(move s)
+    }
+    if seg_start < n {
+        out.push_str(s[seg_start..n])
+    }
+    .String(out.finish())
+}
+
+priv fn filter_newline_to_br(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_no_args("newline_to_br", args)?
+    let s: str = input.to_liquid_str()
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let out = std.text.Builder.with_capacity(n + 16u64)
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if bs[i] == '\r' && i + 1u64 < n && bs[i + 1u64] == '\n' {
+            if start < i { out.push_str(s[start..i]) }
+            out.push_str("<br />\n")
+            i += 2u64
+            start = i
+            continue
+        }
+        if bs[i] == '\n' {
+            if start < i { out.push_str(s[start..i]) }
+            out.push_str("<br />\n")
+            i += 1u64
+            start = i
+            continue
+        }
+        i += 1u64
+    }
+    if start == 0u64 { return .String(move s) }
+    if start < n { out.push_str(s[start..n]) }
+    .String(out.finish())
+}
+
+// ============================================================================
+// URL Filters (`url_encode`, `url_decode`)
+// ============================================================================
+
+@inline
+priv fn hex_upper_digit(v: u8) -> std.text.Ascii {
+    std.text.Ascii(if v < 10u8 { 48u8 + v } else { 55u8 + v })
+}
+
+@inline
+priv fn decode_hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10u8) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10u8) }
+    else { .None }
+}
+
+priv fn filter_url_encode(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_no_args("url_encode", args)?
+    if input is .Nil { return .Nil }
+    let s: str = input.to_liquid_str()
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let out = std.text.Builder.with_capacity(n + (n >> 2u64))
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bs[i]
+        if b < 128u8 && ((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_')
+        {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_ascii(hex_upper_digit(b >> 4u8))
+            out.push_ascii(hex_upper_digit(b & 15u8))
+        }
+        i += 1u64
+    }
+    .String(out.finish())
+}
+
+priv fn filter_url_decode(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_no_args("url_decode", args)?
+    if input is .Nil { return .Nil }
+    let s: str = input.to_liquid_str()
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let buf = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bs[i]
+        if b == '+' {
+            buf.push_byte(' ')
+            i += 1u64
+        } else if b == '%' && i + 2u64 < n {
+            let h1 = decode_hex_nibble(bs[i + 1u64])
+            let h2 = decode_hex_nibble(bs[i + 2u64])
+            if h1 is .Some(hi) && h2 is .Some(lo) {
+                buf.push_byte((hi << 4u8) | lo)
+                i += 3u64
+            } else {
+                buf.push_byte(b)
+                i += 1u64
+            }
+        } else {
+            buf.push_byte(b)
+            i += 1u64
+        }
+    }
+    let decoded: str = try { buf.to_str()? } catch {
+        std.Malformed { .. } => fail Error.new(.InvalidInput, "url_decode produced invalid UTF-8"),
+    }
+    .String(move decoded)
+}
+
+// ============================================================================
+// String Filters
+// ============================================================================
+
+priv fn filter_append(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_max_args("append", args, 1u64)?
+    let rhs: view Value = expect_pos_arg("append", args, 0u64)?
+    let a: str = input.to_liquid_str()
+    let b: str = rhs.to_liquid_str()
+    let out = std.text.Builder.with_capacity(a.len() + b.len())
+    out.push_str(a)
+    out.push_str(b)
+    .String(out.finish())
+}
+
+priv fn filter_prepend(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_max_args("prepend", args, 1u64)?
+    let lhs: view Value = expect_pos_arg("prepend", args, 0u64)?
+    let a: str = lhs.to_liquid_str()
+    let b: str = input.to_liquid_str()
+    let out = std.text.Builder.with_capacity(a.len() + b.len())
+    out.push_str(a)
+    out.push_str(b)
+    .String(out.finish())
+}
+
+priv fn filter_downcase(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_no_args("downcase", args)?
+    let s: str = input.to_liquid_str()
+    .String(std.text.lower(s))
+}
+
+priv fn filter_upcase(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_no_args("upcase", args)?
+    let s: str = input.to_liquid_str()
+    .String(std.text.upper(s))
+}
+
+priv fn filter_capitalize(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_no_args("capitalize", args)?
+    let s: str = input.to_liquid_str()
+    let n: u64 = s.len()
+    if n == 0u64 { return .String("") }
+    let dec = std.text.decode_char(s, 0u64)
+    let out = std.text.Builder.with_capacity(n + 2u64)
+    if dec.c == 0x00DFu32 {
+        out.push_str("SS")
+    } else {
+        out.push_str(std.text.upper(s[0u64..dec.len]))
+    }
+    if dec.len < n {
+        out.push_str(s[dec.len..n])
+    }
+    .String(out.finish())
+}
+
+priv fn trim_start_unicode(s: str) -> str {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bs[i]
+        if b < 128u8 {
+            if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11u8 || b == 12u8 {
+                i += 1u64
+            } else {
+                break
+            }
+        } else {
+            let dec = std.text.decode_char(s, i)
+            if std.text.is_whitespace(dec.c) {
+                i += dec.len
+            } else {
+                break
+            }
+        }
+    }
+    if i == 0u64 { s.clone() } else if i >= n { "" } else { s[i..n].clone() }
+}
+
+priv fn trim_end_unicode(s: str) -> str {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let end: u64 = n
+    while end > 0u64 {
+        let prev_b: u8 = bs[end - 1u64]
+        if prev_b < 128u8 {
+            if prev_b == ' ' || prev_b == '\t' || prev_b == '\n' || prev_b == '\r' || prev_b == 11u8 || prev_b == 12u8 {
+                end -= 1u64
+            } else {
+                break
+            }
+        } else {
+            let start: u64 = std.text.char_start_before(s, end)
+            let dec = std.text.decode_char(s, start)
+            if std.text.is_whitespace(dec.c) {
+                end = start
+            } else {
+                break
+            }
+        }
+    }
+    if end == n { s.clone() } else if end == 0u64 { "" } else { s[0u64..end].clone() }
+}
+
+priv fn filter_lstrip(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_no_args("lstrip", args)?
+    .String(trim_start_unicode(input.to_liquid_str()))
+}
+
+priv fn filter_rstrip(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_no_args("rstrip", args)?
+    .String(trim_end_unicode(input.to_liquid_str()))
+}
+
+priv fn filter_strip(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_no_args("strip", args)?
+    let left: str = trim_start_unicode(input.to_liquid_str())
+    .String(trim_end_unicode(left))
+}
+
+priv fn filter_strip_newlines(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_no_args("strip_newlines", args)?
+    let s: str = input.to_liquid_str()
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let out = std.text.Builder.with_capacity(n)
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if bs[i] == '\n' || bs[i] == '\r' {
+            if start < i { out.push_str(s[start..i]) }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start == 0u64 { return .String(move s) }
+    if start < n { out.push_str(s[start..n]) }
+    .String(out.finish())
+}
+
+priv fn str_replace_all(hay: str, needle: str, rep: str) -> str {
+    if needle.is_empty() { return hay.clone() }
+    hay.replace(needle, rep)
+}
+
+priv fn str_replace_first(hay: str, needle: str, rep: str) -> str {
+    if needle.is_empty() { return hay.clone() }
+    let idx: Option<u64> = try { .Some(hay.find(needle)?) } catch { NotFound {} => .None }
+    let .Some(pos) = idx else { return hay.clone() }
+    let out = std.text.Builder.with_capacity(hay.len() + rep.len())
+    if pos > 0u64 { out.push_str(hay[0u64..pos]) }
+    out.push_str(rep)
+    let after: u64 = pos + needle.len()
+    if after < hay.len() { out.push_str(hay[after..hay.len()]) }
+    out.finish()
+}
+
+priv fn str_replace_last(hay: str, needle: str, rep: str) -> str {
+    if needle.is_empty() { return hay.clone() }
+    let last_pos: Option<u64> = .None
+    let from: u64 = 0u64
+    let hlen: u64 = hay.len()
+    let nlen: u64 = needle.len()
+    while from + nlen <= hlen {
+        let found: Option<u64> = try { .Some(hay.find_from(needle, from)?) } catch { NotFound {} => .None }
+        let .Some(p) = found else { break }
+        last_pos = .Some(p)
+        from = p + 1u64
+    }
+    let .Some(pos) = last_pos else { return hay.clone() }
+    let out = std.text.Builder.with_capacity(hlen + rep.len())
+    if pos > 0u64 { out.push_str(hay[0u64..pos]) }
+    out.push_str(rep)
+    let after: u64 = pos + nlen
+    if after < hlen { out.push_str(hay[after..hlen]) }
+    out.finish()
+}
+
+priv fn filter_remove(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_max_args("remove", args, 1u64)?
+    let needle: str = expect_pos_arg("remove", args, 0u64)?.to_liquid_str()
+    .String(str_replace_all(input.to_liquid_str(), needle, ""))
+}
+
+priv fn filter_remove_first(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_max_args("remove_first", args, 1u64)?
+    let needle: str = expect_pos_arg("remove_first", args, 0u64)?.to_liquid_str()
+    .String(str_replace_first(input.to_liquid_str(), needle, ""))
+}
+
+priv fn filter_remove_last(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_max_args("remove_last", args, 1u64)?
+    let needle: str = expect_pos_arg("remove_last", args, 0u64)?.to_liquid_str()
+    .String(str_replace_last(input.to_liquid_str(), needle, ""))
+}
+
+priv fn filter_replace(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_max_args("replace", args, 2u64)?
+    let needle: str = expect_pos_arg("replace", args, 0u64)?.to_liquid_str()
+    let rep: str = if args.len() >= 2u64 { args[1u64].value.to_liquid_str() } else { "" }
+    .String(str_replace_all(input.to_liquid_str(), needle, rep))
+}
+
+priv fn filter_replace_first(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_max_args("replace_first", args, 2u64)?
+    let needle: str = expect_pos_arg("replace_first", args, 0u64)?.to_liquid_str()
+    let rep: str = if args.len() >= 2u64 { args[1u64].value.to_liquid_str() } else { "" }
+    .String(str_replace_first(input.to_liquid_str(), needle, rep))
+}
+
+priv fn filter_replace_last(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_max_args("replace_last", args, 2u64)?
+    let needle: str = expect_pos_arg("replace_last", args, 0u64)?.to_liquid_str()
+    let rep: str = if args.len() >= 2u64 { args[1u64].value.to_liquid_str() } else { "" }
+    .String(str_replace_last(input.to_liquid_str(), needle, rep))
+}
+
+priv fn filter_slice(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_max_args("slice", args, 2u64)?
+    let off_val: view Value = expect_pos_arg("slice", args, 0u64)?
+    let .Some(offset) = value_to_int_strict(off_val) else {
+        fail Error.new(.InvalidArgument, "'slice' offset must be an integer")
+    }
+    let length: i64 = if args.len() >= 2u64 {
+        let .Some(lv) = value_to_int_strict(args[1u64].value) else {
+            fail Error.new(.InvalidArgument, "'slice' length must be an integer")
+        }
+        lv
+    } else {
+        1i64
+    }
+
+    match input {
+        .Array(xs) => {
+            let total: i64 = xs.len().to_i64()
+            let start: i64 = if offset < 0i64 { total + offset } else { offset }
+            if start < 0i64 || start >= total || length <= 0i64 {
+                return .Array([])
+            }
+            let take: i64 = if start + length > total { total - start } else { length }
+            let out: Vec<Value> = Vec.with_capacity<Value>(take.to_u64())
+            let i: u64 = 0u64
+            let base: u64 = start.to_u64()
+            let cnt: u64 = take.to_u64()
+            while i < cnt {
+                out.push(xs[base + i].clone())
+                i += 1u64
+            }
+            .Array(move out)
+        }
+        _ => {
+            let s: str = input.to_liquid_str()
+            let total: i64 = std.text.char_count(s).to_i64()
+            let start: i64 = if offset < 0i64 { total + offset } else { offset }
+            if start < 0i64 || start >= total || length <= 0i64 {
+                return .String("")
+            }
+            let take: u64 = (if start + length > total { total - start } else { length }).to_u64()
+            let skip: u64 = start.to_u64()
+            let byte_pos: u64 = 0u64
+            let n: u64 = s.len()
+            let idx: u64 = 0u64
+            while idx < skip && byte_pos < n {
+                let dec = std.text.decode_char(s, byte_pos)
+                byte_pos += dec.len
+                idx += 1u64
+            }
+            let start_byte: u64 = byte_pos
+            let taken: u64 = 0u64
+            while taken < take && byte_pos < n {
+                let dec = std.text.decode_char(s, byte_pos)
+                byte_pos += dec.len
+                taken += 1u64
+            }
+            .String(s[start_byte..byte_pos].clone())
+        }
+    }
+}
+
+priv fn filter_split(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_max_args("split", args, 1u64)?
+    let pat: str = expect_pos_arg("split", args, 0u64)?.to_liquid_str()
+    let s: str = input.to_liquid_str()
+    if s.is_empty() {
+        return .Array([])
+    }
+    if pat.is_empty() {
+        let out: Vec<Value> = []
+        let pos: u64 = 0u64
+        let n: u64 = s.len()
+        while pos < n {
+            let dec = std.text.decode_char(s, pos)
+            out.push(.String(s[pos..pos + dec.len].clone()))
+            pos += dec.len
+        }
+        return .Array(move out)
+    }
+    let parts: Vec<str> = s.split(pat)
+    let out: Vec<Value> = Vec.with_capacity<Value>(parts.len())
+    let i: u64 = 0u64
+    while i < parts.len() {
+        out.push(.String(parts[i].clone()))
+        i += 1u64
+    }
+    .Array(move out)
+}
+
+priv fn filter_truncate(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_max_args("truncate", args, 2u64)?
+    let max_len_i: i64 = if args.len() >= 1u64 {
+        let .Some(lv) = value_to_int_loose(args[0u64].value) else {
+            fail Error.new(.InvalidArgument, "'truncate' length must be an integer")
+        }
+        lv
+    } else {
+        50i64
+    }
+    let ellipsis: str = if args.len() >= 2u64 { args[1u64].value.to_liquid_str() } else { "..." }
+    let s: str = input.to_liquid_str()
+    if max_len_i < 0i64 {
+        return .String(move s)
+    }
+    let max_len: u64 = max_len_i.to_u64()
+    let total_g: u64 = std.text.grapheme_count(s)
+    if total_g <= max_len {
+        return .String(move s)
+    }
+    let ell_g: u64 = std.text.grapheme_count(ellipsis)
+    let keep: u64 = if max_len > ell_g { max_len - ell_g } else { 0u64 }
+    let pos: u64 = 0u64
+    let taken: u64 = 0u64
+    let n: u64 = s.len()
+    while taken < keep && pos < n {
+        pos = std.text.next_grapheme(s, pos)
+        taken += 1u64
+    }
+    let out = std.text.Builder.with_capacity(pos + ellipsis.len())
+    if pos > 0u64 { out.push_str(s[0u64..pos]) }
+    out.push_str(ellipsis)
+    .String(out.finish())
+}
+
+priv fn filter_truncatewords(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_max_args("truncatewords", args, 2u64)?
+    let max_words_i: i64 = if args.len() >= 1u64 {
+        let .Some(wv) = value_to_int_loose(args[0u64].value) else {
+            fail Error.new(.InvalidArgument, "'truncatewords' count must be an integer")
+        }
+        wv
+    } else {
+        15i64
+    }
+    let ellipsis: str = if args.len() >= 2u64 { args[1u64].value.to_liquid_str() } else { "..." }
+    let s: str = input.to_liquid_str()
+    if max_words_i < 0i64 || s.is_empty() {
+        return .String(move s)
+    }
+    let words: Vec<str> = s.split(" ")
+    let limit: u64 = max_words_i.to_u64()
+    if words.len() <= limit {
+        return .String(move s)
+    }
+    let out = std.text.Builder.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < limit {
+        if i > 0u64 { out.push_byte(' ') }
+        out.push_str(words[i])
+        i += 1u64
+    }
+    out.push_str(ellipsis)
+    .String(out.finish())
+}
+
+// ============================================================================
+// Size & Array Filters
+// ============================================================================
+
+priv fn filter_size(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_no_args("size", args)?
+    .Int(input.liquid_size())
+}
+
+priv fn filter_first(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_no_args("first", args)?
+    match input {
+        .Array(xs) => if xs.len() > 0u64 { xs[0u64].clone() } else { .Nil },
+        .String(s) => {
+            if s.is_empty() {
+                .String("")
+            } else {
+                let dec = std.text.decode_char(s, 0u64)
+                .String(s[0u64..dec.len].clone())
+            }
+        }
+        .Nil => .Nil,
+        _ => {
+            let s: str = input.to_liquid_str()
+            if s.is_empty() {
+                .String("")
+            } else {
+                let dec = std.text.decode_char(s, 0u64)
+                .String(s[0u64..dec.len].clone())
+            }
+        }
+    }
+}
+
+priv fn filter_last(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_no_args("last", args)?
+    match input {
+        .Array(xs) => if xs.len() > 0u64 { xs[xs.len() - 1u64].clone() } else { .Nil },
+        .String(s) => {
+            let n: u64 = s.len()
+            if n == 0u64 {
+                .String("")
+            } else {
+                let start: u64 = std.text.char_start_before(s, n)
+                .String(s[start..n].clone())
+            }
+        }
+        .Nil => .Nil,
+        _ => {
+            let s: str = input.to_liquid_str()
+            let n: u64 = s.len()
+            if n == 0u64 {
+                .String("")
+            } else {
+                let start: u64 = std.text.char_start_before(s, n)
+                .String(s[start..n].clone())
+            }
+        }
+    }
+}
+
+priv fn filter_join(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_max_args("join", args, 1u64)?
+    let sep: str = if args.len() >= 1u64 { args[0u64].value.to_liquid_str() } else { " " }
+    match input {
+        .Array(xs) => {
+            let out = std.text.Builder.with_capacity(xs.len() * 8u64)
+            let i: u64 = 0u64
+            while i < xs.len() {
+                if i > 0u64 { out.push_str(sep) }
+                push_value_rendered(mut out, xs[i])
+                i += 1u64
+            }
+            .String(out.finish())
+        }
+        _ => fail Error.new(.InvalidInput, "'join' expects an array"),
+    }
+}
+
+priv fn filter_concat(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_max_args("concat", args, 1u64)?
+    let rhs: view Value = expect_pos_arg("concat", args, 0u64)?
+    match (input, rhs) {
+        (.Array(a), .Array(b)) => {
+            let out: Vec<Value> = Vec.with_capacity<Value>(a.len() + b.len())
+            let i: u64 = 0u64
+            while i < a.len() { out.push(a[i].clone()); i += 1u64 }
+            let j: u64 = 0u64
+            while j < b.len() { out.push(b[j].clone()); j += 1u64 }
+            .Array(move out)
+        }
+        (.Array(_), _) => fail Error.new(.InvalidArgument, "'concat' argument must be an array"),
+        _ => fail Error.new(.InvalidInput, "'concat' expects an array"),
+    }
+}
+
+priv fn filter_reverse(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_no_args("reverse", args)?
+    match input {
+        .Array(xs) => {
+            let n: u64 = xs.len()
+            let out: Vec<Value> = Vec.with_capacity<Value>(n)
+            let i: u64 = n
+            while i > 0u64 {
+                i -= 1u64
+                out.push(xs[i].clone())
+            }
+            .Array(move out)
+        }
+        _ => fail Error.new(.InvalidInput, "'reverse' expects an array"),
+    }
+}
+
+priv fn filter_compact(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_max_args("compact", args, 1u64)?
+    let prop: Option<str> = if args.len() >= 1u64 { .Some(args[0u64].value.to_liquid_str()) } else { .None }
+    match input {
+        .Array(xs) => {
+            let out: Vec<Value> = Vec.with_capacity<Value>(xs.len())
+            if prop is .Some(pname) {
+                let i: u64 = 0u64
+                while i < xs.len() {
+                    if !(xs[i] is .Object(_)) {
+                        fail Error.new(.InvalidInput, "'compact' with property expects an array of objects")
+                    }
+                    i += 1u64
+                }
+                i = 0u64
+                while i < xs.len() {
+                    let keep: bool = match xs[i].get_view(pname) {
+                        .Some(v) => !(v is .Nil),
+                        .None => false,
+                    }
+                    if keep { out.push(xs[i].clone()) }
+                    i += 1u64
+                }
+            } else {
+                let i: u64 = 0u64
+                while i < xs.len() {
+                    if !(xs[i] is .Nil) { out.push(xs[i].clone()) }
+                    i += 1u64
+                }
+            }
+            .Array(move out)
+        }
+        _ => fail Error.new(.InvalidInput, "'compact' expects an array"),
+    }
+}
+
+priv fn filter_map(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_max_args("map", args, 1u64)?
+    let prop: str = expect_pos_arg("map", args, 0u64)?.to_liquid_str()
+    match input {
+        .Array(xs) => {
+            let out: Vec<Value> = Vec.with_capacity<Value>(xs.len())
+            let i: u64 = 0u64
+            while i < xs.len() {
+                if xs[i].get_view(prop) is .Some(v) {
+                    out.push(v.to_owned())
+                }
+                i += 1u64
+            }
+            .Array(move out)
+        }
+        .Object(o) => {
+            let out: Vec<Value> = []
+            if o.get_view(prop) is .Some(v) {
+                out.push(v.to_owned())
+            }
+            .Array(move out)
+        }
+        _ => fail Error.new(.InvalidInput, "'map' expects an array or object"),
+    }
+}
+
+priv fn filter_uniq(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_max_args("uniq", args, 1u64)?
+    let prop: Option<str> = if args.len() >= 1u64 { .Some(args[0u64].value.to_liquid_str()) } else { .None }
+    match input {
+        .Array(xs) => {
+            let out: Vec<Value> = Vec.with_capacity<Value>(xs.len())
+            if prop is .Some(pname) {
+                let seen: Vec<Value> = Vec.with_capacity<Value>(xs.len())
+                let i: u64 = 0u64
+                while i < xs.len() {
+                    let key_val: Value = match xs[i].get_view(pname) {
+                        .Some(v) => v.to_owned(),
+                        .None => .Nil,
+                    }
+                    let dup: bool = false
+                    let j: u64 = 0u64
+                    while j < seen.len() {
+                        if liquid_eq(seen[j], key_val) {
+                            dup = true
+                            break
+                        }
+                        j += 1u64
+                    }
+                    if !dup {
+                        seen.push(move key_val)
+                        out.push(xs[i].clone())
+                    }
+                    i += 1u64
+                }
+            } else {
+                let i: u64 = 0u64
+                while i < xs.len() {
+                    let dup: bool = false
+                    let j: u64 = 0u64
+                    while j < out.len() {
+                        if liquid_eq(out[j], xs[i]) {
+                            dup = true
+                            break
+                        }
+                        j += 1u64
+                    }
+                    if !dup {
+                        out.push(xs[i].clone())
+                    }
+                    i += 1u64
+                }
+            }
+            .Array(move out)
+        }
+        _ => fail Error.new(.InvalidInput, "'uniq' expects an array"),
+    }
+}
+
+priv fn filter_where(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_max_args("where", args, 2u64)?
+    let prop: str = expect_pos_arg("where", args, 0u64)?.to_liquid_str()
+    let has_target: bool = args.len() >= 2u64
+    let seq: Vec<Value> = match input {
+        .Array(xs) => {
+            let i: u64 = 0u64
+            while i < xs.len() {
+                if !(xs[i] is .Object(_)) {
+                    return .Nil
+                }
+                i += 1u64
+            }
+            xs.clone()
+        }
+        .Object(_) => [input.clone()],
+        _ => fail Error.new(.InvalidInput, "'where' expects an array of objects or an object"),
+    }
+    let out: Vec<Value> = []
+    let i: u64 = 0u64
+    while i < seq.len() {
+        let matched: bool = match seq[i].get_view(prop) {
+            .Some(v) => {
+                if has_target {
+                    liquid_eq(v, args[1u64].value)
+                } else {
+                    v.is_truthy()
+                }
+            }
+            .None => false,
+        }
+        if matched {
+            out.push(seq[i].clone())
+        }
+        i += 1u64
+    }
+    .Array(move out)
+}
+
+priv fn nil_safe_order(a: Value, b: Value) -> Ordering {
+    if a is .Nil && b is .Nil { return .Equal }
+    if a is .Nil { return .Greater }
+    if b is .Nil { return .Less }
+    match liquid_cmp(a, b) {
+        .Some(ord) => ord,
+        .None => .Equal,
+    }
+}
+
+priv fn filter_sort(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_max_args("sort", args, 1u64)?
+    let prop: Option<str> = if args.len() >= 1u64 { .Some(args[0u64].value.to_liquid_str()) } else { .None }
+    let items: Vec<Value> = match input {
+        .Array(xs) => xs.clone(),
+        .Nil => [],
+        _ => [input.clone()],
+    }
+    if prop is .Some(pname) {
+        let i: u64 = 0u64
+        while i < items.len() {
+            if !(items[i] is .Object(_)) {
+                fail Error.new(.InvalidInput, "'sort' with property expects an array of objects")
+            }
+            i += 1u64
+        }
+        items.sort_by { (a: Value, b: Value) -> Ordering =>
+            let va: Value = match a.get_view(pname) { .Some(v) => v.to_owned(), .None => .Nil }
+            let vb: Value = match b.get_view(pname) { .Some(v) => v.to_owned(), .None => .Nil }
+            nil_safe_order(va, vb)
+        }
+    } else {
+        items.sort_by { (a: Value, b: Value) -> Ordering => nil_safe_order(a, b) }
+    }
+    .Array(move items)
+}
+
+priv struct NatSortItem {
+    key: Option<str>
+    val: Value
+}
+
+priv fn filter_sort_natural(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_max_args("sort_natural", args, 1u64)?
+    let prop: Option<str> = if args.len() >= 1u64 { .Some(args[0u64].value.to_liquid_str()) } else { .None }
+    let raw_items: Vec<Value> = match input {
+        .Array(xs) => xs.clone(),
+        .Nil => [],
+        _ => [input.clone()],
+    }
+    if prop is .Some(_) {
+        let i: u64 = 0u64
+        while i < raw_items.len() {
+            if !(raw_items[i] is .Object(_)) {
+                fail Error.new(.InvalidInput, "'sort_natural' with property expects an array of objects")
+            }
+            i += 1u64
+        }
+    }
+    let keyed: Vec<NatSortItem> = Vec.with_capacity<NatSortItem>(raw_items.len())
+    let i: u64 = 0u64
+    while i < raw_items.len() {
+        let k: Option<str> = match prop {
+            .Some(pname) => match raw_items[i].get_view(pname) {
+                .Some(v) => if v is .Nil { .None } else { .Some(std.text.lower(v.to_liquid_str())) },
+                .None => .None,
+            }
+            .None => if raw_items[i] is .Nil { .None } else { .Some(std.text.lower(raw_items[i].to_liquid_str())) },
+        }
+        keyed.push(NatSortItem { key: move k, val: raw_items[i].clone() })
+        i += 1u64
+    }
+    keyed.sort_by { (a: NatSortItem, b: NatSortItem) -> Ordering =>
+        match (a.key, b.key) {
+            (.None, .None) => .Equal,
+            (.None, .Some(_)) => .Greater,
+            (.Some(_), .None) => .Less,
+            (.Some(ka), .Some(kb)) => if ka < kb { .Less } else if ka > kb { .Greater } else { .Equal },
+        }
+    }
+    let out: Vec<Value> = Vec.with_capacity<Value>(keyed.len())
+    for item in move keyed {
+        out.push(move item.val)
+    }
+    .Array(move out)
+}
+
+// ============================================================================
+// Math Filters (`abs`, `at_least`, `at_most`, `ceil`, `floor`, `round`,
+// `plus`, `minus`, `times`, `divided_by`, `modulo`)
+// ============================================================================
+
+priv fn filter_abs(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_no_args("abs", args)?
+    if value_to_int_strict(input) is .Some(n) {
+        if n < 0i64 {
+            if n == std.i64.MIN { return .Float(9223372036854775808.0) }
+            return .Int(-n)
+        }
+        return .Int(n)
+    }
+    if value_to_f64_strict(input) is .Some(x) {
+        return .Float(if x < 0.0 { -x } else { x })
+    }
+    fail Error.new(.InvalidInput, "'abs' expects a number")
+}
+
+priv fn filter_at_least(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_max_args("at_least", args, 1u64)?
+    let rhs: view Value = expect_pos_arg("at_least", args, 0u64)?
+    if value_to_int_strict(input) is .Some(a) && value_to_int_strict(rhs) is .Some(b) {
+        return .Int(if a >= b { a } else { b })
+    }
+    if value_to_f64_strict(input) is .Some(a) && value_to_f64_strict(rhs) is .Some(b) {
+        return .Float(if a >= b { a } else { b })
+    }
+    fail Error.new(.InvalidArgument, "'at_least' expects numeric operands")
+}
+
+priv fn filter_at_most(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_max_args("at_most", args, 1u64)?
+    let rhs: view Value = expect_pos_arg("at_most", args, 0u64)?
+    if value_to_int_strict(input) is .Some(a) && value_to_int_strict(rhs) is .Some(b) {
+        return .Int(if a <= b { a } else { b })
+    }
+    if value_to_f64_strict(input) is .Some(a) && value_to_f64_strict(rhs) is .Some(b) {
+        return .Float(if a <= b { a } else { b })
+    }
+    fail Error.new(.InvalidArgument, "'at_most' expects numeric operands")
+}
+
+priv fn filter_ceil(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_no_args("ceil", args)?
+    let .Some(x) = value_to_f64_strict(input) else {
+        fail Error.new(.InvalidInput, "'ceil' expects a number")
+    }
+    if !std.f64.is_finite(x) {
+        fail Error.new(.InvalidInput, "'ceil' input is not finite")
+    }
+    .Int(std.f64.ceil(x).to_i64())
+}
+
+priv fn filter_floor(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_no_args("floor", args)?
+    let .Some(x) = value_to_f64_strict(input) else {
+        fail Error.new(.InvalidInput, "'floor' expects a number")
+    }
+    if !std.f64.is_finite(x) {
+        fail Error.new(.InvalidInput, "'floor' input is not finite")
+    }
+    .Int(std.f64.floor(x).to_i64())
+}
+
+priv fn pow10_f64(exp: u64) -> f64 {
+    let p: f64 = 1.0
+    let i: u64 = 0u64
+    while i < exp {
+        p = p * 10.0
+        i += 1u64
+    }
+    p
+}
+
+priv fn filter_round(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_max_args("round", args, 1u64)?
+    let .Some(x) = value_to_f64_strict(input) else {
+        fail Error.new(.InvalidInput, "'round' expects a number")
+    }
+    if !std.f64.is_finite(x) {
+        fail Error.new(.InvalidInput, "'round' input is not finite")
+    }
+    let dec: i64 = if args.len() >= 1u64 {
+        let .Some(d) = value_to_int_loose(args[0u64].value) else {
+            fail Error.new(.InvalidArgument, "'round' precision must be an integer")
+        }
+        d
+    } else {
+        0i64
+    }
+    if dec <= 0i64 {
+        return .Int(std.f64.round(x).to_i64())
+    }
+    if dec > 15i64 {
+        return .Float(x)
+    }
+    let mult: f64 = pow10_f64(dec.to_u64())
+    .Float(std.f64.round(x * mult) / mult)
+}
+
+priv fn filter_plus(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_max_args("plus", args, 1u64)?
+    let rhs: view Value = expect_pos_arg("plus", args, 0u64)?
+    if value_to_int_strict(input) is .Some(a) && value_to_int_strict(rhs) is .Some(b) {
+        let sum: Option<i64> = try { .Some(a.checked_add(b)?) } catch { std.Overflow { .. } => .None }
+        if sum is .Some(s) { return .Int(s) }
+        return .Float(a.to_f64() + b.to_f64())
+    }
+    if value_to_f64_strict(input) is .Some(a) && value_to_f64_strict(rhs) is .Some(b) {
+        return .Float(a + b)
+    }
+    fail Error.new(.InvalidArgument, "'plus' expects numeric operands")
+}
+
+priv fn filter_minus(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_max_args("minus", args, 1u64)?
+    let rhs: view Value = expect_pos_arg("minus", args, 0u64)?
+    if value_to_int_strict(input) is .Some(a) && value_to_int_strict(rhs) is .Some(b) {
+        let diff: Option<i64> = try { .Some(a.checked_sub(b)?) } catch { std.Overflow { .. } => .None }
+        if diff is .Some(d) { return .Int(d) }
+        return .Float(a.to_f64() - b.to_f64())
+    }
+    if value_to_f64_strict(input) is .Some(a) && value_to_f64_strict(rhs) is .Some(b) {
+        return .Float(a - b)
+    }
+    fail Error.new(.InvalidArgument, "'minus' expects numeric operands")
+}
+
+priv fn filter_times(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_max_args("times", args, 1u64)?
+    let rhs: view Value = expect_pos_arg("times", args, 0u64)?
+    if value_to_int_strict(input) is .Some(a) && value_to_int_strict(rhs) is .Some(b) {
+        let prod: Option<i64> = try { .Some(a.checked_mul(b)?) } catch { std.Overflow { .. } => .None }
+        if prod is .Some(p) { return .Int(p) }
+        return .Float(a.to_f64() * b.to_f64())
+    }
+    if value_to_f64_strict(input) is .Some(a) && value_to_f64_strict(rhs) is .Some(b) {
+        return .Float(a * b)
+    }
+    fail Error.new(.InvalidArgument, "'times' expects numeric operands")
+}
+
+priv fn filter_divided_by(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_max_args("divided_by", args, 1u64)?
+    let rhs: view Value = expect_pos_arg("divided_by", args, 0u64)?
+    if value_to_int_strict(input) is .Some(a) && value_to_int_strict(rhs) is .Some(b) {
+        if b == 0i64 {
+            fail Error.new(.DivisionByZero, "'divided_by' cannot divide by zero")
+        }
+        if a == std.i64.MIN && b == -1i64 {
+            return .Float(9223372036854775808.0)
+        }
+        return .Int(a / b)
+    }
+    if value_to_f64_strict(input) is .Some(a) && value_to_f64_strict(rhs) is .Some(b) {
+        if b == 0.0 {
+            fail Error.new(.DivisionByZero, "'divided_by' cannot divide by zero")
+        }
+        return .Float(a / b)
+    }
+    fail Error.new(.InvalidArgument, "'divided_by' expects numeric operands")
+}
+
+priv fn filter_modulo(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_max_args("modulo", args, 1u64)?
+    let rhs: view Value = expect_pos_arg("modulo", args, 0u64)?
+    if value_to_int_strict(input) is .Some(a) && value_to_int_strict(rhs) is .Some(b) {
+        if b == 0i64 {
+            fail Error.new(.DivisionByZero, "'modulo' cannot divide by zero")
+        }
+        if a == std.i64.MIN && b == -1i64 {
+            return .Int(0i64)
+        }
+        return .Int(a % b)
+    }
+    if value_to_f64_strict(input) is .Some(a) && value_to_f64_strict(rhs) is .Some(b) {
+        if b == 0.0 {
+            fail Error.new(.DivisionByZero, "'modulo' cannot divide by zero")
+        }
+        let q: f64 = std.f64.trunc(a / b)
+        return .Float(a - q * b)
+    }
+    fail Error.new(.InvalidArgument, "'modulo' expects numeric operands")
+}
+
+// ============================================================================
+// General Filter: `default` (with `allow_false: true`)
+// ============================================================================
+
+priv fn filter_default(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    let fallback: Value = .String("")
+    let allow_false: bool = false
+    let got_pos: bool = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        match args[i].key {
+            .Some(k) => {
+                if k == "allow_false" {
+                    allow_false = args[i].value.is_truthy()
+                } else {
+                    fail Error.new(.InvalidArgument, "unknown keyword argument '$k' in 'default'")
+                }
+            }
+            .None => {
+                if !got_pos {
+                    fallback = args[i].value.clone()
+                    got_pos = true
+                } else {
+                    fail Error.new(.InvalidArgument, "'default' received too many positional arguments")
+                }
+            }
+        }
+        i += 1u64
+    }
+    if input.is_default_trigger(allow_false) {
+        fallback
+    } else {
+        input.clone()
+    }
+}
+
+// ============================================================================
+// Pure `date` Filter & strftime Engine (Zero OS Clock / `caps: []`)
+// ============================================================================
+
+@derive(Copy)
+priv struct CivilDateTime {
+    year: i32
+    month: u8      // 1..=12
+    day: u8        // 1..=31
+    hour: u8       // 0..=23
+    minute: u8     // 0..=59
+    second: u8     // 0..=59
+    offset_sec: i64 // seconds east of UTC
+}
+
+priv fn filter_date(input: Value, args: [FilterArg]) -> Value fails { Error } {
+    check_max_args("date", args, 1u64)?
+    let fmt_val: view Value = expect_pos_arg("date", args, 0u64)?
+    if input is .Nil || fmt_val is .Nil {
+        return input.clone()
+    }
+    let fmt: str = fmt_val.to_liquid_str()
+    if fmt.is_empty() {
+        return input.clone()
+    }
+    let parsed: Option<CivilDateTime> = match input {
+        .Int(ts) => .Some(civil_from_unix_secs(ts, 0i64)),
+        .String(s) => parse_liquid_datetime(s),
+        _ => .None,
+    }
+    let .Some(dt) = parsed else {
+        return input.clone()
+    }
+    .String(format_strftime(dt, fmt)?)
+}
+
+priv fn civil_from_unix_secs(unix_secs: i64, offset_sec: i64) -> CivilDateTime {
+    let local_secs: i64 = unix_secs + offset_sec
+    let days: i64 = std.i64.div_floor(local_secs, 86400i64)
+    let sod: i64 = std.i64.rem_floor(local_secs, 86400i64)
+    let clamped_days: i64 = std.num.clamp(days, std.time.CIVIL_MIN_DAY, std.time.CIVIL_MAX_DAY)
+    let d: std.time.Date = std.time.civil_from_days(clamped_days)
+    let hour: u8 = (sod / 3600i64).to_u8()
+    let rem: i64 = sod % 3600i64
+    let minute: u8 = (rem / 60i64).to_u8()
+    let second: u8 = (rem % 60i64).to_u8()
+    CivilDateTime {
+        year: d.year,
+        month: d.month,
+        day: d.day,
+        hour,
+        minute,
+        second,
+        offset_sec,
+    }
+}
+
+priv fn unix_secs_from_civil(dt: CivilDateTime) -> i64 {
+    let d: std.time.Date = try {
+        std.time.date(dt.year, std.time.Month(dt.month), std.time.Day(dt.day))?
+    } catch {
+        std.Malformed { .. } => std.time.Date { year: 1970i32, month: std.time.Month(1u8), day: std.time.Day(1u8) },
+    }
+    let days: i64 = std.time.days_from_civil(d)
+    let sod: i64 = dt.hour.to_i64() * 3600i64 + dt.minute.to_i64() * 60i64 + dt.second.to_i64()
+    days * 86400i64 + sod - dt.offset_sec
+}
+
+priv fn parse_u64_digits(bs: [u8], pos: u64, count: u64) -> Option<u64> {
+    if pos + count > bs.len() { return .None }
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < count {
+        let b: u8 = bs[pos + i]
+        if b < '0' || b > '9' { return .None }
+        v = v * 10u64 + (b - '0').to_u64()
+        i += 1u64
+    }
+    .Some(v)
+}
+
+priv fn parse_u64_1_or_2(bs: [u8], mut pos: u64) -> Option<u64> {
+    let n: u64 = bs.len()
+    if pos >= n || bs[pos] < '0' || bs[pos] > '9' { return .None }
+    let v: u64 = (bs[pos] - '0').to_u64()
+    pos += 1u64
+    if pos < n && bs[pos] >= '0' && bs[pos] <= '9' {
+        v = v * 10u64 + (bs[pos] - '0').to_u64()
+        pos += 1u64
+    }
+    .Some(v)
+}
+
+priv fn parse_month_name(word: str) -> Option<u8> {
+    let lo: str = std.text.ascii_lower_str(word)
+    if lo == "jan" || lo == "january" { .Some(1u8) }
+    else if lo == "feb" || lo == "february" { .Some(2u8) }
+    else if lo == "mar" || lo == "march" { .Some(3u8) }
+    else if lo == "apr" || lo == "april" { .Some(4u8) }
+    else if lo == "may" { .Some(5u8) }
+    else if lo == "jun" || lo == "june" { .Some(6u8) }
+    else if lo == "jul" || lo == "july" { .Some(7u8) }
+    else if lo == "aug" || lo == "august" { .Some(8u8) }
+    else if lo == "sep" || lo == "sept" || lo == "september" { .Some(9u8) }
+    else if lo == "oct" || lo == "october" { .Some(10u8) }
+    else if lo == "nov" || lo == "november" { .Some(11u8) }
+    else if lo == "dec" || lo == "december" { .Some(12u8) }
+    else { .None }
+}
+
+priv fn validate_civil(year: i32, month: u8, day: u8, hour: u8, minute: u8, second: u8, offset_sec: i64) -> Option<CivilDateTime> {
+    if month < 1u8 || month > 12u8 || day < 1u8 || day > 31u8 { return .None }
+    if hour > 23u8 || minute > 59u8 || second > 59u8 { return .None }
+    let ok: bool = try {
+        let _ = std.time.date(year, std.time.Month(month), std.time.Day(day))?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    }
+    if !ok { return .None }
+    .Some(CivilDateTime { year, month, day, hour, minute, second, offset_sec })
+}
+
+/// Parse optional timezone suffix: `Z`, `+HH:MM`, `-HH:MM`, `+HHMM`, `-HHMM`, `UTC`, `GMT`.
+priv fn parse_tz_suffix(bs: [u8], mut pos: u64) -> Option<i64> {
+    let n: u64 = bs.len()
+    while pos < n && bs[pos] == ' ' { pos += 1u64 }
+    if pos >= n { return .Some(0i64) }
+    let b: u8 = bs[pos]
+    if (b == 'Z' || b == 'z') && pos + 1u64 == n {
+        return .Some(0i64)
+    }
+    if pos + 3u64 == n {
+        if starts_with_ci_bytes(bs, pos, "UTC") || starts_with_ci_bytes(bs, pos, "GMT") {
+            return .Some(0i64)
+        }
+    }
+    if b == '+' || b == '-' {
+        let sign: i64 = if b == '-' { -1i64 } else { 1i64 }
+        pos += 1u64
+        let .Some(oh) = parse_u64_digits(bs, pos, 2u64) else { return .None }
+        pos += 2u64
+        if pos < n && bs[pos] == ':' { pos += 1u64 }
+        let .Some(om) = parse_u64_digits(bs, pos, 2u64) else { return .None }
+        pos += 2u64
+        if pos != n || oh > 23u64 || om > 59u64 { return .None }
+        return .Some(sign * (oh.to_i64() * 3600i64 + om.to_i64() * 60i64))
+    }
+    .None
+}
+
+/// Parse `HH:MM:SS[.frac][tz]` starting at `pos`.
+priv fn parse_hms_tail(bs: [u8], mut pos: u64) -> Option<(u8, u8, u8, i64)> {
+    let n: u64 = bs.len()
+    let .Some(hh) = parse_u64_digits(bs, pos, 2u64) else { return .None }
+    pos += 2u64
+    if pos >= n || bs[pos] != ':' { return .None }
+    pos += 1u64
+    let .Some(mm) = parse_u64_digits(bs, pos, 2u64) else { return .None }
+    pos += 2u64
+    let ss: u64 = 0u64
+    if pos < n && bs[pos] == ':' {
+        pos += 1u64
+        let .Some(sv) = parse_u64_digits(bs, pos, 2u64) else { return .None }
+        ss = sv
+        pos += 2u64
+    }
+    // Optional fractional seconds `.123456`
+    if pos < n && bs[pos] == '.' {
+        pos += 1u64
+        let frac_start: u64 = pos
+        while pos < n && bs[pos] >= '0' && bs[pos] <= '9' { pos += 1u64 }
+        if pos == frac_start { return .None }
+    }
+    let .Some(off) = parse_tz_suffix(bs, mut pos) else { return .None }
+    .Some((hh.to_u8(), mm.to_u8(), ss.to_u8(), off))
+}
+
+/// Parse Liquid date strings (Unix timestamps, ISO 8601 / RFC 3339, `YYYY-MM-DD HH:MM:SS [±HHMM]`,
+/// `DD Mon YYYY HH:MM:SS [±HHMM]`, `MM/DD/YYYY [HH:MM:SS]`, `Dow Mon DD HH:MM:SS YYYY [±HHMM]`).
+priv fn parse_liquid_datetime(raw: str) -> Option<CivilDateTime> {
+    let s: str = raw.trim()
+    if s.is_empty() { return .None }
+    // 1. Numeric Unix epoch seconds string
+    if parse_i64_trimmed(s) is .Some(unix_s) {
+        return .Some(civil_from_unix_secs(unix_s, 0i64))
+    }
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+
+    // 2. ISO 8601 / RFC 3339: `YYYY-MM-DD` with optional `[T| ]HH:MM[:SS][.frac][tz]`
+    if n >= 10u64 && bs[4u64] == '-' && bs[7u64] == '-' {
+        if parse_u64_digits(bs, 0u64, 4u64) is .Some(y)
+            && parse_u64_digits(bs, 5u64, 2u64) is .Some(mo)
+            && parse_u64_digits(bs, 8u64, 2u64) is .Some(d)
+        {
+            if n == 10u64 {
+                return validate_civil(y.to_i32(), mo.to_u8(), d.to_u8(), 0u8, 0u8, 0u8, 0i64)
+            }
+            if bs[10u64] == 'T' || bs[10u64] == 't' || bs[10u64] == ' ' {
+                let p: u64 = 11u64
+                if parse_hms_tail(bs, mut p) is .Some(t) {
+                    return validate_civil(y.to_i32(), mo.to_u8(), d.to_u8(), t.0, t.1, t.2, t.3)
+                }
+            }
+        }
+    }
+
+    // 3. `MM/DD/YYYY [HH:MM:SS [tz]]`
+    if n >= 10u64 && bs[2u64] == '/' && bs[5u64] == '/' {
+        if parse_u64_digits(bs, 0u64, 2u64) is .Some(mo)
+            && parse_u64_digits(bs, 3u64, 2u64) is .Some(d)
+            && parse_u64_digits(bs, 6u64, 4u64) is .Some(y)
+        {
+            if n == 10u64 {
+                return validate_civil(y.to_i32(), mo.to_u8(), d.to_u8(), 0u8, 0u8, 0u8, 0i64)
+            }
+            if bs[10u64] == ' ' {
+                let p: u64 = 11u64
+                if parse_hms_tail(bs, mut p) is .Some(t) {
+                    return validate_civil(y.to_i32(), mo.to_u8(), d.to_u8(), t.0, t.1, t.2, t.3)
+                }
+            }
+        }
+    }
+
+    // 4. `DD Mon YYYY [HH:MM:SS [tz]]` / `DD Month YYYY [HH:MM:SS [tz]]`
+    if bs[0u64] >= '0' && bs[0u64] <= '9' {
+        let p: u64 = 0u64
+        if parse_u64_1_or_2(bs, mut p) is .Some(d) {
+            if p < n && bs[p] == ' ' {
+                while p < n && bs[p] == ' ' { p += 1u64 }
+                let mstart: u64 = p
+                while p < n && ((bs[p] >= 'a' && bs[p] <= 'z') || (bs[p] >= 'A' && bs[p] <= 'Z')) { p += 1u64 }
+                if p > mstart && p < n && bs[p] == ' ' {
+                    if parse_month_name(s[mstart..p]) is .Some(mo) {
+                        while p < n && bs[p] == ' ' { p += 1u64 }
+                        if parse_u64_digits(bs, p, 4u64) is .Some(y) {
+                            p += 4u64
+                            if p == n {
+                                return validate_civil(y.to_i32(), mo, d.to_u8(), 0u8, 0u8, 0u8, 0i64)
+                            }
+                            if bs[p] == ' ' {
+                                while p < n && bs[p] == ' ' { p += 1u64 }
+                                if parse_hms_tail(bs, mut p) is .Some(t) {
+                                    return validate_civil(y.to_i32(), mo, d.to_u8(), t.0, t.1, t.2, t.3)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. `Dow Mon DD HH:MM:SS YYYY [±HHMM]` (e.g. `"Fri Jul 16 01:00:00 2004"`)
+    let parts: Vec<str> = std.text.split_whitespace(s)
+    if parts.len() == 5u64 || parts.len() == 6u64 {
+        if parse_month_name(parts[1u64]) is .Some(mo) {
+            let dp: u64 = 0u64
+            let dbs: [u8] = parts[2u64]
+            if parse_u64_1_or_2(dbs, mut dp) is .Some(d) && dp == dbs.len() {
+                let ybs: [u8] = parts[4u64]
+                if ybs.len() == 4u64 {
+                    if parse_u64_digits(ybs, 0u64, 4u64) is .Some(y) {
+                        let tbs: [u8] = parts[3u64]
+                        let tp: u64 = 0u64
+                        if parse_hms_tail(tbs, mut tp) is .Some(t) {
+                            let off: i64 = if parts.len() == 6u64 {
+                                let zbs: [u8] = parts[5u64]
+                                let zp: u64 = 0u64
+                                let .Some(ov) = parse_tz_suffix(zbs, mut zp) else { return .None }
+                                ov
+                            } else {
+                                0i64
+                            }
+                            return validate_civil(y.to_i32(), mo, d.to_u8(), t.0, t.1, t.2, off)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    .None
+}
+
+priv fn push_padded_u64(mut out: std.text.Builder, val: u64, width: u64, pad: u8) {
+    let tmp: str = ""
+    std.text.push_u64(mut tmp, val)
+    if pad != 0u8 && tmp.len() < width {
+        let need: u64 = width - tmp.len()
+        let k: u64 = 0u64
+        while k < need {
+            out.push_byte(pad)
+            k += 1u64
+        }
+    }
+    out.push_str(tmp)
+}
+
+priv fn day_of_year(year: i32, month: u8, day: u8) -> u64 {
+    let d1: std.time.Date = std.time.Date { year, month: std.time.Month(1u8), day: std.time.Day(1u8) }
+    let dc: std.time.Date = std.time.Date { year, month: std.time.Month(month), day: std.time.Day(day) }
+    (std.time.days_from_civil(dc) - std.time.days_from_civil(d1) + 1i64).to_u64()
+}
+
+priv fn format_strftime(dt: CivilDateTime, fmt: str) -> str fails { Error } {
+    let d: std.time.Date = std.time.Date {
+        year: dt.year,
+        month: std.time.Month(dt.month),
+        day: std.time.Day(dt.day),
+    }
+    let wd: std.time.Weekday = std.time.weekday(d)
+    let wd_sun0: u64 = match wd {
+        .Sun => 0u64, .Mon => 1u64, .Tue => 2u64, .Wed => 3u64, .Thu => 4u64, .Fri => 5u64, .Sat => 6u64,
+    }
+    let wd_mon1: u64 = match wd {
+        .Mon => 1u64, .Tue => 2u64, .Wed => 3u64, .Thu => 4u64, .Fri => 5u64, .Sat => 6u64, .Sun => 7u64,
+    }
+    let h12: u64 = {
+        let h: u64 = dt.hour.to_u64() % 12u64
+        if h == 0u64 { 12u64 } else { h }
+    }
+
+    let bs: [u8] = fmt
+    let n: u64 = bs.len()
+    let out = std.text.Builder.with_capacity(n + 16u64)
+    let i: u64 = 0u64
+    while i < n {
+        if bs[i] != '%' {
+            let start: u64 = i
+            while i < n && bs[i] != '%' { i += 1u64 }
+            out.push_str(fmt[start..i])
+            continue
+        }
+        i += 1u64
+        if i >= n {
+            fail Error.new(.InvalidDateFormat, "dangling '%' in date format string")
+        }
+        // Optional padding flag `-`, `_`, `0`
+        let flag: u8 = 0u8
+        if bs[i] == '-' || bs[i] == '_' || bs[i] == '0' {
+            flag = bs[i]
+            i += 1u64
+            if i >= n {
+                fail Error.new(.InvalidDateFormat, "incomplete format specifier after flag")
+            }
+        }
+        let spec: u8 = bs[i]
+        i += 1u64
+        let pad_zero: u8 = if flag == '-' { 0u8 } else if flag == '_' { ' ' } else { '0' }
+        let pad_space: u8 = if flag == '-' { 0u8 } else if flag == '0' { '0' } else { ' ' }
+
+        if spec == '%' {
+            out.push_byte('%')
+        } else if spec == 'n' {
+            out.push_byte('\n')
+        } else if spec == 't' {
+            out.push_byte('\t')
+        } else if spec == 'Y' {
+            if dt.year < 0i32 {
+                out.push_byte('-')
+                push_padded_u64(mut out, (-dt.year.to_i64()).to_u64(), 4u64, pad_zero)
+            } else {
+                push_padded_u64(mut out, dt.year.to_u64(), 4u64, pad_zero)
+            }
+        } else if spec == 'y' {
+            let yy: u64 = (std.i64.rem_floor(dt.year.to_i64(), 100i64)).to_u64()
+            push_padded_u64(mut out, yy, 2u64, pad_zero)
+        } else if spec == 'C' {
+            let cc: i64 = std.i64.div_floor(dt.year.to_i64(), 100i64)
+            if cc < 0i64 { out.push_i64(cc) } else { push_padded_u64(mut out, cc.to_u64(), 2u64, pad_zero) }
+        } else if spec == 'm' {
+            push_padded_u64(mut out, dt.month.to_u64(), 2u64, pad_zero)
+        } else if spec == 'd' {
+            push_padded_u64(mut out, dt.day.to_u64(), 2u64, pad_zero)
+        } else if spec == 'e' {
+            push_padded_u64(mut out, dt.day.to_u64(), 2u64, pad_space)
+        } else if spec == 'H' {
+            push_padded_u64(mut out, dt.hour.to_u64(), 2u64, pad_zero)
+        } else if spec == 'k' {
+            push_padded_u64(mut out, dt.hour.to_u64(), 2u64, pad_space)
+        } else if spec == 'I' {
+            push_padded_u64(mut out, h12, 2u64, pad_zero)
+        } else if spec == 'l' {
+            push_padded_u64(mut out, h12, 2u64, pad_space)
+        } else if spec == 'M' {
+            push_padded_u64(mut out, dt.minute.to_u64(), 2u64, pad_zero)
+        } else if spec == 'S' {
+            push_padded_u64(mut out, dt.second.to_u64(), 2u64, pad_zero)
+        } else if spec == 'b' || spec == 'h' {
+            out.push_str(std.time.month_short(d.month))
+        } else if spec == 'B' {
+            out.push_str(std.time.month_long(d.month))
+        } else if spec == 'a' {
+            out.push_str(std.time.weekday_short(wd))
+        } else if spec == 'A' {
+            out.push_str(std.time.weekday_long(wd))
+        } else if spec == 'p' {
+            out.push_str(if dt.hour < 12u8 { "AM" } else { "PM" })
+        } else if spec == 'P' {
+            out.push_str(if dt.hour < 12u8 { "am" } else { "pm" })
+        } else if spec == 'j' {
+            push_padded_u64(mut out, day_of_year(dt.year, dt.month, dt.day), 3u64, pad_zero)
+        } else if spec == 'w' {
+            out.push_u64(wd_sun0)
+        } else if spec == 'u' {
+            out.push_u64(wd_mon1)
+        } else if spec == 's' {
+            out.push_i64(unix_secs_from_civil(dt))
+        } else if spec == 'z' {
+            let neg: bool = dt.offset_sec < 0i64
+            let abs_off: u64 = (if neg { -dt.offset_sec } else { dt.offset_sec }).to_u64()
+            out.push_byte(if neg { '-' } else { '+' })
+            push_padded_u64(mut out, abs_off / 3600u64, 2u64, '0')
+            push_padded_u64(mut out, (abs_off % 3600u64) / 60u64, 2u64, '0')
+        } else if spec == 'Z' {
+            if dt.offset_sec == 0i64 {
+                out.push_str("UTC")
+            } else {
+                let neg: bool = dt.offset_sec < 0i64
+                let abs_off: u64 = (if neg { -dt.offset_sec } else { dt.offset_sec }).to_u64()
+                out.push_byte(if neg { '-' } else { '+' })
+                push_padded_u64(mut out, abs_off / 3600u64, 2u64, '0')
+                push_padded_u64(mut out, (abs_off % 3600u64) / 60u64, 2u64, '0')
+            }
+        } else if spec == 'F' {
+            push_padded_u64(mut out, dt.year.to_u64(), 4u64, '0')
+            out.push_byte('-')
+            push_padded_u64(mut out, dt.month.to_u64(), 2u64, '0')
+            out.push_byte('-')
+            push_padded_u64(mut out, dt.day.to_u64(), 2u64, '0')
+        } else if spec == 'D' {
+            push_padded_u64(mut out, dt.month.to_u64(), 2u64, '0')
+            out.push_byte('/')
+            push_padded_u64(mut out, dt.day.to_u64(), 2u64, '0')
+            out.push_byte('/')
+            push_padded_u64(mut out, (std.i64.rem_floor(dt.year.to_i64(), 100i64)).to_u64(), 2u64, '0')
+        } else if spec == 'T' {
+            push_padded_u64(mut out, dt.hour.to_u64(), 2u64, '0')
+            out.push_byte(':')
+            push_padded_u64(mut out, dt.minute.to_u64(), 2u64, '0')
+            out.push_byte(':')
+            push_padded_u64(mut out, dt.second.to_u64(), 2u64, '0')
+        } else if spec == 'R' {
+            push_padded_u64(mut out, dt.hour.to_u64(), 2u64, '0')
+            out.push_byte(':')
+            push_padded_u64(mut out, dt.minute.to_u64(), 2u64, '0')
+        } else if spec == 'r' {
+            push_padded_u64(mut out, h12, 2u64, '0')
+            out.push_byte(':')
+            push_padded_u64(mut out, dt.minute.to_u64(), 2u64, '0')
+            out.push_byte(':')
+            push_padded_u64(mut out, dt.second.to_u64(), 2u64, '0')
+            out.push_byte(' ')
+            out.push_str(if dt.hour < 12u8 { "AM" } else { "PM" })
+        } else {
+            fail Error.new(.InvalidDateFormat, "unsupported strftime specifier in '$fmt'")
+        }
+    }
+    out.finish()
+}

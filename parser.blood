@@ -1,0 +1,1595 @@
+/// Single-pass `[u8]` lexer and recursive-descent AST parser for Shopify / Jekyll Liquid.
+/// Supports `{{ ... }}`, `{% ... %}`, whitespace stripping (`{{-`, `-}}`, `{%-`, `-%}`),
+/// `{% raw %}`, nested `{% comment %}`, inline `{% # ... %}`, multi-line `{% liquid ... %}`,
+/// ranges `(a..b)`, negative/dynamic path indices, filter pipelines with positional & keyword args,
+/// and right-to-left `and` / `or` condition precedence per the Shopify Liquid specification.
+namespace liquid
+
+/// Public convenience entry point: compile a Liquid template string into a reusable `Template`.
+pub fn parse(src: str) -> Template fails { Error } {
+    parse_named(src, .None)?
+}
+
+/// Compile a Liquid template string with an optional template name for error reporting.
+pub fn parse_named(src: str, name: Option<str>) -> Template fails { Error } {
+    let items: Vec<RawItem> = tokenize_template(src, name)?
+    let pos: u64 = 0u64
+    let nodes: Vec<Node> = parse_block(items, mut pos, name, .None)?
+    Template {
+        nodes: move nodes,
+        name: match name {
+            .Some(n) => .Some(n.clone()),
+            .None => .None,
+        },
+        source_len: src.len(),
+    }
+}
+
+// ============================================================================
+// Stage 1: Template Delimiter Lexer over `[u8]`
+// ============================================================================
+
+priv enum RawItem {
+    Text {
+        text: str
+        line: u32
+        col: u32
+    }
+    Output {
+        inner: str
+        line: u32
+        col: u32
+    }
+    Tag {
+        inner: str
+        line: u32
+        col: u32
+    }
+}
+
+@inline
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11u8 || b == 12u8
+}
+
+@inline
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+@inline
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn trim_leading_ws(s: str) -> str {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let i: u64 = 0u64
+    while i < n && is_ascii_ws(bs[i]) {
+        i += 1u64
+    }
+    if i == 0u64 { s.clone() } else if i >= n { "" } else { s[i..n].clone() }
+}
+
+priv fn trim_trailing_ws(s: str) -> str {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let end: u64 = n
+    while end > 0u64 && is_ascii_ws(bs[end - 1u64]) {
+        end -= 1u64
+    }
+    if end == n { s.clone() } else if end == 0u64 { "" } else { s[0u64..end].clone() }
+}
+
+priv fn trim_prev_text_right(mut items: Vec<RawItem>) {
+    let n: u64 = items.len()
+    if n == 0u64 { return }
+    let last_idx: u64 = n - 1u64
+    if items[last_idx] is .Text { text, line, col } {
+        let trimmed: str = trim_trailing_ws(text)
+        if trimmed.is_empty() {
+            items.truncate(last_idx)
+        } else {
+            items[last_idx] = RawItem.Text { text: move trimmed, line, col }
+        }
+    }
+}
+
+priv fn push_text_item(mut items: Vec<RawItem>, move text: str, line: u32, col: u32, mut pending_trim_right: bool) {
+    let final_text: str = if pending_trim_right {
+        pending_trim_right = false
+        trim_leading_ws(text)
+    } else {
+        move text
+    }
+    if final_text.is_empty() { return }
+    let n: u64 = items.len()
+    if n > 0u64 {
+        let last_idx: u64 = n - 1u64
+        if items[last_idx] is .Text { text: prev_text, line: prev_line, col: prev_col } {
+            let merged: str = prev_text.clone()
+            merged.push(final_text)
+            items[last_idx] = RawItem.Text { text: move merged, line: prev_line, col: prev_col }
+            return
+        }
+    }
+    items.push(RawItem.Text { text: move final_text, line, col })
+}
+
+priv fn advance_lc(bs: [u8], from: u64, to: u64, mut line: u32, mut col: u32) {
+    let i: u64 = from
+    while i < to {
+        if bs[i] == '\n' {
+            line += 1u32
+            col = 1u32
+        } else {
+            col += 1u32
+        }
+        i += 1u64
+    }
+}
+
+/// Find the closing delimiter (`}}` or `%}`) starting at `start`, respecting `'...'` and `"..."` strings
+/// when `respect_quotes` is true. Returns the byte index of the first char of the 2-byte close delimiter.
+priv fn find_close_delim(bs: [u8], start: u64, c0: u8, c1: u8, respect_quotes: bool) -> Option<u64> {
+    let n: u64 = bs.len()
+    let i: u64 = start
+    let quote: u8 = 0u8
+    while i < n {
+        let b: u8 = bs[i]
+        if respect_quotes {
+            if quote != 0u8 {
+                if b == quote {
+                    quote = 0u8
+                }
+                i += 1u64
+                continue
+            }
+            if b == '\'' || b == '"' {
+                quote = b
+                i += 1u64
+                continue
+            }
+        }
+        if b == c0 && i + 1u64 < n && bs[i + 1u64] == c1 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Extract the leading tag keyword from a trimmed tag body (stops at whitespace or `#`).
+priv fn extract_tag_head(inner: str) -> view str {
+    let bs: [u8] = inner
+    let n: u64 = bs.len()
+    let i: u64 = 0u64
+    while i < n && is_ascii_ws(bs[i]) {
+        i += 1u64
+    }
+    let start: u64 = i
+    if i < n && bs[i] == '#' {
+        return inner[start..i + 1u64]
+    }
+    while i < n && !is_ascii_ws(bs[i]) {
+        i += 1u64
+    }
+    inner[start..i]
+}
+
+/// Check if `bs[pos..]` begins a Liquid tag whose sole keyword is `want` (e.g. `endraw`, `comment`, `endcomment`, `raw`).
+/// Returns `.Some((trim_left, trim_right, end_after_close))` when matched.
+priv fn match_simple_tag_at(bs: [u8], pos: u64, want: str) -> Option<(bool, bool, u64)> {
+    let n: u64 = bs.len()
+    if pos + 4u64 > n || bs[pos] != '{' || bs[pos + 1u64] != '%' {
+        return .None
+    }
+    let i: u64 = pos + 2u64
+    let trim_left: bool = false
+    if i < n && bs[i] == '-' {
+        trim_left = true
+        i += 1u64
+    }
+    while i < n && is_ascii_ws(bs[i]) {
+        i += 1u64
+    }
+    let wbs: [u8] = want
+    let wlen: u64 = wbs.len()
+    if i + wlen > n { return .None }
+    let k: u64 = 0u64
+    while k < wlen {
+        if bs[i + k] != wbs[k] { return .None }
+        k += 1u64
+    }
+    i += wlen
+    // Must be followed by whitespace, `-`, or `%`
+    if i < n && !is_ascii_ws(bs[i]) && bs[i] != '-' && bs[i] != '%' {
+        return .None
+    }
+    while i < n && is_ascii_ws(bs[i]) {
+        i += 1u64
+    }
+    let trim_right: bool = false
+    if i < n && bs[i] == '-' {
+        if i + 2u64 < n && bs[i + 1u64] == '%' && bs[i + 2u64] == '}' {
+            trim_right = true
+            return .Some((trim_left, trim_right, i + 3u64))
+        }
+        return .None
+    }
+    if i + 1u64 < n && bs[i] == '%' && bs[i + 1u64] == '}' {
+        return .Some((trim_left, trim_right, i + 2u64))
+    }
+    .None
+}
+
+priv fn tokenize_template(src: str, name: Option<str>) -> Vec<RawItem> fails { Error } {
+    let bs: [u8] = src
+    let n: u64 = bs.len()
+    let items: Vec<RawItem> = []
+    let i: u64 = 0u64
+    let text_start: u64 = 0u64
+    let line: u32 = 1u32
+    let col: u32 = 1u32
+    let text_line: u32 = 1u32
+    let text_col: u32 = 1u32
+    let pending_trim_right: bool = false
+
+    while i < n {
+        if bs[i] == '{' && i + 1u64 < n && (bs[i + 1u64] == '{' || bs[i + 1u64] == '%') {
+            let is_output: bool = bs[i + 1u64] == '{'
+            // Flush preceding plain text
+            if text_start < i {
+                push_text_item(mut items, src[text_start..i].clone(), text_line, text_col, mut pending_trim_right)
+            } else {
+                // Adjacent tag cancels pending_trim_right (no intervening text)
+                pending_trim_right = false
+            }
+
+            let tag_line: u32 = line
+            let tag_col: u32 = col
+            let inner_start: u64 = i + 2u64
+            let trim_left: bool = false
+            if inner_start < n && bs[inner_start] == '-' {
+                trim_left = true
+                inner_start += 1u64
+            }
+
+            if is_output {
+                let .Some(close_pos) = find_close_delim(bs, inner_start, '}', '}', true) else {
+                    fail Error.at(.UnclosedTag, "unclosed output tag '{{'", name, tag_line, tag_col)
+                }
+                let inner_end: u64 = close_pos
+                let trim_right: bool = false
+                if inner_end > inner_start && bs[inner_end - 1u64] == '-' {
+                    trim_right = true
+                    inner_end -= 1u64
+                }
+                if trim_left {
+                    trim_prev_text_right(mut items)
+                }
+                items.push(RawItem.Output {
+                    inner: src[inner_start..inner_end].clone(),
+                    line: tag_line,
+                    col: tag_col,
+                })
+                pending_trim_right = trim_right
+                let next_i: u64 = close_pos + 2u64
+                advance_lc(bs, i, next_i, mut line, mut col)
+                i = next_i
+                text_start = i
+                text_line = line
+                text_col = col
+            } else {
+                // Check if inline comment `{% # ... %}`
+                let ws_p: u64 = inner_start
+                while ws_p < n && is_ascii_ws(bs[ws_p]) {
+                    ws_p += 1u64
+                }
+                let is_hash_comment: bool = ws_p < n && bs[ws_p] == '#'
+                let .Some(close_pos) = find_close_delim(bs, inner_start, '%', '}', !is_hash_comment) else {
+                    fail Error.at(.UnclosedTag, "unclosed tag '{%'", name, tag_line, tag_col)
+                }
+                let inner_end: u64 = close_pos
+                let trim_right: bool = false
+                if inner_end > inner_start && bs[inner_end - 1u64] == '-' {
+                    trim_right = true
+                    inner_end -= 1u64
+                }
+                if trim_left {
+                    trim_prev_text_right(mut items)
+                }
+                let inner_view: view str = src[inner_start..inner_end]
+                let head: view str = extract_tag_head(inner_view)
+                let after_tag: u64 = close_pos + 2u64
+                advance_lc(bs, i, after_tag, mut line, mut col)
+
+                if head == "#" {
+                    // Inline comment: emits nothing, still honors whitespace control
+                    pending_trim_right = trim_right
+                    i = after_tag
+                    text_start = i
+                    text_line = line
+                    text_col = col
+                } else if head == "raw" {
+                    // Validate no extraneous args in `{% raw %}`
+                    let rest: str = inner_view.trim()
+                    if rest != "raw" {
+                        fail Error.at(.SyntaxError, "unexpected arguments in raw tag", name, tag_line, tag_col)
+                    }
+                    let raw_start: u64 = after_tag
+                    let raw_line: u32 = line
+                    let raw_col: u32 = col
+                    let scan: u64 = raw_start
+                    let found_end: Option<(u64, bool, bool, u64)> = .None
+                    while scan < n {
+                        if bs[scan] == '{' {
+                            if match_simple_tag_at(bs, scan, "endraw") is .Some(m) {
+                                found_end = .Some((scan, m.0, m.1, m.2))
+                                break
+                            }
+                        }
+                        scan += 1u64
+                    }
+                    let .Some(end_info) = found_end else {
+                        fail Error.at(.UnclosedBlock, "unclosed raw block (expected '{% endraw %}')", name, tag_line, tag_col)
+                    }
+                    let raw_end: u64 = end_info.0
+                    let end_trim_left: bool = end_info.1
+                    let end_trim_right: bool = end_info.2
+                    let after_endraw: u64 = end_info.3
+                    let raw_text: str = src[raw_start..raw_end].clone()
+                    if trim_right {
+                        raw_text = trim_leading_ws(raw_text)
+                    }
+                    if end_trim_left {
+                        raw_text = trim_trailing_ws(raw_text)
+                    }
+                    let dummy_trim: bool = false
+                    push_text_item(mut items, move raw_text, raw_line, raw_col, mut dummy_trim)
+                    pending_trim_right = end_trim_right
+                    advance_lc(bs, raw_start, after_endraw, mut line, mut col)
+                    i = after_endraw
+                    text_start = i
+                    text_line = line
+                    text_col = col
+                } else if head == "comment" {
+                    let rest: str = inner_view.trim()
+                    if rest != "comment" {
+                        fail Error.at(.SyntaxError, "unexpected arguments in comment tag", name, tag_line, tag_col)
+                    }
+                    let scan: u64 = after_tag
+                    let depth: u64 = 1u64
+                    let in_raw: bool = false
+                    let end_trim_right: bool = false
+                    let after_endcomment: u64 = after_tag
+                    while scan < n && depth > 0u64 {
+                        if bs[scan] == '{' {
+                            if in_raw {
+                                if match_simple_tag_at(bs, scan, "endraw") is .Some(m) {
+                                    in_raw = false
+                                    scan = m.2
+                                    continue
+                                }
+                            } else {
+                                if match_simple_tag_at(bs, scan, "raw") is .Some(m) {
+                                    in_raw = true
+                                    scan = m.2
+                                    continue
+                                }
+                                if match_simple_tag_at(bs, scan, "comment") is .Some(m) {
+                                    depth += 1u64
+                                    scan = m.2
+                                    continue
+                                }
+                                if match_simple_tag_at(bs, scan, "endcomment") is .Some(m) {
+                                    depth -= 1u64
+                                    if depth == 0u64 {
+                                        end_trim_right = m.1
+                                        after_endcomment = m.2
+                                        break
+                                    }
+                                    scan = m.2
+                                    continue
+                                }
+                            }
+                        }
+                        scan += 1u64
+                    }
+                    if depth > 0u64 {
+                        fail Error.at(.UnclosedBlock, "unclosed comment block (expected '{% endcomment %}')", name, tag_line, tag_col)
+                    }
+                    pending_trim_right = end_trim_right
+                    advance_lc(bs, after_tag, after_endcomment, mut line, mut col)
+                    i = after_endcomment
+                    text_start = i
+                    text_line = line
+                    text_col = col
+                } else if head == "liquid" {
+                    expand_liquid_tag(inner_view, tag_line, mut items)
+                    pending_trim_right = trim_right
+                    i = after_tag
+                    text_start = i
+                    text_line = line
+                    text_col = col
+                } else {
+                    items.push(RawItem.Tag {
+                        inner: inner_view.to_owned(),
+                        line: tag_line,
+                        col: tag_col,
+                    })
+                    pending_trim_right = trim_right
+                    i = after_tag
+                    text_start = i
+                    text_line = line
+                    text_col = col
+                }
+            }
+        } else {
+            if bs[i] == '\n' {
+                line += 1u32
+                col = 1u32
+            } else {
+                col += 1u32
+            }
+            i += 1u64
+        }
+    }
+
+    if text_start < n {
+        push_text_item(mut items, src[text_start..n].clone(), text_line, text_col, mut pending_trim_right)
+    }
+
+    items
+}
+
+/// Expand a multi-line `{% liquid ... %}` tag into synthetic `RawItem.Tag` lines.
+priv fn expand_liquid_tag(inner: str, base_line: u32, mut items: Vec<RawItem>) {
+    let bs: [u8] = inner
+    let n: u64 = bs.len()
+    let i: u64 = 0u64
+    let cur_line: u32 = base_line
+    // Skip leading whitespace and the keyword `liquid`
+    while i < n && is_ascii_ws(bs[i]) {
+        if bs[i] == '\n' { cur_line += 1u32 }
+        i += 1u64
+    }
+    i += 6u64 // len("liquid")
+    while i < n {
+        let line_start: u64 = i
+        let line_no: u32 = cur_line
+        while i < n && bs[i] != '\n' {
+            i += 1u64
+        }
+        let line_end: u64 = i
+        if line_end > line_start && bs[line_end - 1u64] == '\r' {
+            line_end -= 1u64
+        }
+        if i < n && bs[i] == '\n' {
+            i += 1u64
+            cur_line += 1u32
+        }
+        let line_str: str = inner[line_start..line_end].trim()
+        if line_str.is_empty() {
+            continue
+        }
+        if line_str.byte(0u64) == '#' {
+            continue
+        }
+        items.push(RawItem.Tag {
+            inner: move line_str,
+            line: line_no,
+            col: 1u32,
+        })
+    }
+}
+
+// ============================================================================
+// Stage 2: Inner Token Lexer for Expressions & Tag Arguments
+// ============================================================================
+
+priv enum TokKind {
+    Ident(str)
+    String(str)
+    Int(i64)
+    Float(f64)
+    DotDot
+    Dot
+    EqEq
+    BangEq
+    LtGt
+    LtEq
+    GtEq
+    Lt
+    Gt
+    Eq
+    Pipe
+    Colon
+    Comma
+    LBracket
+    RBracket
+    LParen
+    RParen
+}
+
+priv struct Tok {
+    kind: TokKind
+    raw: str
+    offset: u64
+}
+
+priv fn lex_inner(s: str, name: Option<str>, line: u32, col: u32) -> Vec<Tok> fails { Error } {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let out: Vec<Tok> = []
+    let i: u64 = 0u64
+
+    while i < n {
+        let b: u8 = bs[i]
+        if is_ascii_ws(b) {
+            i += 1u64
+            continue
+        }
+        let start: u64 = i
+        // Quoted strings (raw per Liquid spec)
+        if b == '\'' || b == '"' {
+            let q: u8 = b
+            i += 1u64
+            let content_start: u64 = i
+            while i < n && bs[i] != q {
+                i += 1u64
+            }
+            if i >= n {
+                fail Error.at(.SyntaxError, "unterminated string literal", name, line, col)
+            }
+            let val: str = s[content_start..i].clone()
+            i += 1u64
+            out.push(Tok { kind: .String(move val), raw: s[start..i].clone(), offset: start })
+            continue
+        }
+        // Two-character operators first
+        if b == '.' && i + 1u64 < n && bs[i + 1u64] == '.' {
+            out.push(Tok { kind: .DotDot, raw: "..", offset: start })
+            i += 2u64
+            continue
+        }
+        if b == '=' && i + 1u64 < n && bs[i + 1u64] == '=' {
+            out.push(Tok { kind: .EqEq, raw: "==", offset: start })
+            i += 2u64
+            continue
+        }
+        if b == '!' && i + 1u64 < n && bs[i + 1u64] == '=' {
+            out.push(Tok { kind: .BangEq, raw: "!=", offset: start })
+            i += 2u64
+            continue
+        }
+        if b == '<' && i + 1u64 < n && bs[i + 1u64] == '>' {
+            out.push(Tok { kind: .LtGt, raw: "<>", offset: start })
+            i += 2u64
+            continue
+        }
+        if b == '<' && i + 1u64 < n && bs[i + 1u64] == '=' {
+            out.push(Tok { kind: .LtEq, raw: "<=", offset: start })
+            i += 2u64
+            continue
+        }
+        if b == '>' && i + 1u64 < n && bs[i + 1u64] == '=' {
+            out.push(Tok { kind: .GtEq, raw: ">=", offset: start })
+            i += 2u64
+            continue
+        }
+        // Single-character punctuation
+        if b == '.' { out.push(Tok { kind: .Dot, raw: ".", offset: start }); i += 1u64; continue }
+        if b == '<' { out.push(Tok { kind: .Lt, raw: "<", offset: start }); i += 1u64; continue }
+        if b == '>' { out.push(Tok { kind: .Gt, raw: ">", offset: start }); i += 1u64; continue }
+        if b == '=' { out.push(Tok { kind: .Eq, raw: "=", offset: start }); i += 1u64; continue }
+        if b == '|' { out.push(Tok { kind: .Pipe, raw: "|", offset: start }); i += 1u64; continue }
+        if b == ':' { out.push(Tok { kind: .Colon, raw: ":", offset: start }); i += 1u64; continue }
+        if b == ',' { out.push(Tok { kind: .Comma, raw: ",", offset: start }); i += 1u64; continue }
+        if b == '[' { out.push(Tok { kind: .LBracket, raw: "[", offset: start }); i += 1u64; continue }
+        if b == ']' { out.push(Tok { kind: .RBracket, raw: "]", offset: start }); i += 1u64; continue }
+        if b == '(' { out.push(Tok { kind: .LParen, raw: "(", offset: start }); i += 1u64; continue }
+        if b == ')' { out.push(Tok { kind: .RParen, raw: ")", offset: start }); i += 1u64; continue }
+
+        // Number literal: digits, or `+/-` followed by digits
+        if is_ascii_digit(b) || ((b == '-' || b == '+') && i + 1u64 < n && is_ascii_digit(bs[i + 1u64])) {
+            if b == '-' || b == '+' {
+                i += 1u64
+            }
+            while i < n && is_ascii_digit(bs[i]) {
+                i += 1u64
+            }
+            let is_float: bool = false
+            // Only parse `.` as decimal point if followed by digit (not `..` range!)
+            if i + 1u64 < n && bs[i] == '.' && is_ascii_digit(bs[i + 1u64]) {
+                is_float = true
+                i += 1u64
+                while i < n && is_ascii_digit(bs[i]) {
+                    i += 1u64
+                }
+            }
+            let raw_num: str = s[start..i].clone()
+            if is_float {
+                let fv: f64 = try { std.num.parse_f64(raw_num)? } catch {
+                    std.Malformed { .. } => fail Error.at(.SyntaxError, "invalid float literal", name, line, col),
+                }
+                out.push(Tok { kind: .Float(fv), raw: move raw_num, offset: start })
+            } else {
+                let iv: Option<i64> = try { .Some(std.num.parse_i64(raw_num)?) } catch {
+                    std.Malformed { .. } => .None,
+                    std.Overflow { .. } => .None,
+                }
+                if iv is .Some(num) {
+                    out.push(Tok { kind: .Int(num), raw: move raw_num, offset: start })
+                } else {
+                    let fv: f64 = try { std.num.parse_f64(raw_num)? } catch {
+                        std.Malformed { .. } => fail Error.at(.SyntaxError, "invalid integer literal", name, line, col),
+                    }
+                    out.push(Tok { kind: .Float(fv), raw: move raw_num, offset: start })
+                }
+            }
+            continue
+        }
+
+        // Identifier: starts with ASCII letter, `_`, or `-` (not followed by digit)
+        if is_ascii_alpha(b) || b == '_' || b == '-' {
+            i += 1u64
+            while i < n && (is_ascii_alpha(bs[i]) || is_ascii_digit(bs[i]) || bs[i] == '_' || bs[i] == '-') {
+                i += 1u64
+            }
+            // Optional trailing `?` (e.g. `a.empty?`)
+            if i < n && bs[i] == '?' {
+                i += 1u64
+            }
+            let id: str = s[start..i].clone()
+            out.push(Tok { kind: .Ident(id.clone()), raw: move id, offset: start })
+            continue
+        }
+
+        fail Error.at(.SyntaxError, "unexpected character in Liquid tag/expression", name, line, col)
+    }
+    out
+}
+
+// ============================================================================
+// Stage 3: Expression, FilterChain & Condition Parsers
+// ============================================================================
+
+priv fn parse_expr(toks: [Tok], mut pos: u64, name: Option<str>, line: u32, col: u32) -> Expr fails { Error } {
+    if pos >= toks.len() {
+        fail Error.at(.SyntaxError, "expected expression", name, line, col)
+    }
+    let tk: view Tok = toks[pos]
+    match tk.kind {
+        .String(s) => {
+            pos += 1u64
+            .String(s.clone())
+        }
+        .Int(n) => {
+            pos += 1u64
+            .Int(n)
+        }
+        .Float(x) => {
+            pos += 1u64
+            .Float(x)
+        }
+        .LParen => {
+            pos += 1u64
+            let start_e: Expr = parse_expr(toks, mut pos, name, line, col)?
+            if pos >= toks.len() || !(toks[pos].kind is .DotDot) {
+                fail Error.at(.SyntaxError, "expected '..' in range expression", name, line, col)
+            }
+            pos += 1u64
+            let end_e: Expr = parse_expr(toks, mut pos, name, line, col)?
+            if pos >= toks.len() || !(toks[pos].kind is .RParen) {
+                fail Error.at(.SyntaxError, "expected ')' closing range expression", name, line, col)
+            }
+            pos += 1u64
+            .Range { start: move start_e, end: move end_e }
+        }
+        .Ident(id) => {
+            pos += 1u64
+            // Check keyword literals ONLY when not followed by `.` or `[`
+            let has_suffix: bool = pos < toks.len() && (toks[pos].kind is .Dot || toks[pos].kind is .LBracket)
+            if !has_suffix {
+                if id == "nil" || id == "null" { return .Nil }
+                if id == "empty" { return .Empty }
+                if id == "blank" { return .Blank }
+                if id == "true" { return .Bool(true) }
+                if id == "false" { return .Bool(false) }
+            }
+            let segs: Vec<PathSeg> = []
+            while pos < toks.len() {
+                if toks[pos].kind is .Dot {
+                    pos += 1u64
+                    if pos >= toks.len() {
+                        fail Error.at(.SyntaxError, "expected property name after '.'", name, line, col)
+                    }
+                    match toks[pos].kind {
+                        .Ident(field) => {
+                            segs.push(.Field(field.clone()))
+                            pos += 1u64
+                        }
+                        .Int(idx) => {
+                            segs.push(.Index(Expr.Int(idx)))
+                            pos += 1u64
+                        }
+                        _ => fail Error.at(.SyntaxError, "expected property name after '.'", name, line, col),
+                    }
+                } else if toks[pos].kind is .LBracket {
+                    pos += 1u64
+                    let idx_expr: Expr = parse_expr(toks, mut pos, name, line, col)?
+                    if pos >= toks.len() || !(toks[pos].kind is .RBracket) {
+                        fail Error.at(.SyntaxError, "expected ']' closing index expression", name, line, col)
+                    }
+                    pos += 1u64
+                    segs.push(.Index(move idx_expr))
+                } else {
+                    break
+                }
+            }
+            .Var(VarPath { root: id.clone(), segs: move segs })
+        }
+        _ => fail Error.at(.SyntaxError, "unexpected token in expression", name, line, col),
+    }
+}
+
+priv fn parse_filter_chain(toks: [Tok], mut pos: u64, name: Option<str>, line: u32, col: u32) -> FilterChain fails { Error } {
+    let expr: Expr = parse_expr(toks, mut pos, name, line, col)?
+    let filters: Vec<FilterExpr> = []
+    while pos < toks.len() && toks[pos].kind is .Pipe {
+        pos += 1u64
+        if pos >= toks.len() {
+            fail Error.at(.SyntaxError, "expected filter name after '|'", name, line, col)
+        }
+        let fname: str = match toks[pos].kind {
+            .Ident(id) => id.clone(),
+            _ => fail Error.at(.SyntaxError, "expected filter identifier after '|'", name, line, col),
+        }
+        pos += 1u64
+        let args: Vec<FilterArgExpr> = []
+        if pos < toks.len() && toks[pos].kind is .Colon {
+            pos += 1u64
+            while true {
+                if pos >= toks.len() {
+                    fail Error.at(.SyntaxError, "expected filter argument", name, line, col)
+                }
+                // Check for keyword argument `key: expr`
+                let is_kw: bool = toks[pos].kind is .Ident(_) && pos + 1u64 < toks.len() && toks[pos + 1u64].kind is .Colon
+                if is_kw {
+                    let kname: str = match toks[pos].kind {
+                        .Ident(k) => k.clone(),
+                        _ => "",
+                    }
+                    pos += 2u64
+                    let val_e: Expr = parse_expr(toks, mut pos, name, line, col)?
+                    args.push(FilterArgExpr { key: .Some(move kname), value: move val_e })
+                } else {
+                    let val_e: Expr = parse_expr(toks, mut pos, name, line, col)?
+                    args.push(FilterArgExpr { key: .None, value: move val_e })
+                }
+                if pos < toks.len() && toks[pos].kind is .Comma {
+                    pos += 1u64
+                } else {
+                    break
+                }
+            }
+        }
+        filters.push(FilterExpr { name: move fname, args: move args, line, col })
+    }
+    FilterChain { expr: move expr, filters: move filters, line, col }
+}
+
+priv fn parse_comp_op(tk: Tok) -> Option<CompOp> {
+    match tk.kind {
+        .EqEq => .Some(.Eq),
+        .BangEq => .Some(.Ne),
+        .LtGt => .Some(.Ne),
+        .Lt => .Some(.Lt),
+        .LtEq => .Some(.Le),
+        .Gt => .Some(.Gt),
+        .GtEq => .Some(.Ge),
+        .Ident(id) => if id == "contains" { .Some(.Contains) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn parse_atom_condition(toks: [Tok], mut pos: u64, name: Option<str>, line: u32, col: u32) -> CondExpr fails { Error } {
+    let lhs: Expr = parse_expr(toks, mut pos, name, line, col)?
+    if pos < toks.len() {
+        if parse_comp_op(toks[pos]) is .Some(op) {
+            pos += 1u64
+            let rhs: Expr = parse_expr(toks, mut pos, name, line, col)?
+            return .Compare { op, lhs: move lhs, rhs: move rhs }
+        }
+    }
+    .Truthy(move lhs)
+}
+
+/// Parse a Liquid boolean condition with Shopify Liquid's **right-to-left** precedence for `and` / `or`.
+/// For example:
+/// - `a or b and c` parses as `a or (b and c)`
+/// - `a and b or c` parses as `a and (b or c)`
+priv fn parse_condition(toks: [Tok], mut pos: u64, name: Option<str>, line: u32, col: u32) -> CondExpr fails { Error } {
+    let atoms: Vec<CondExpr> = []
+    let ops: Vec<bool> = [] // true = and, false = or
+    atoms.push(parse_atom_condition(toks, mut pos, name, line, col)?)
+    while pos < toks.len() {
+        let is_and: bool = match toks[pos].kind {
+            .Ident(id) if id == "and" => true,
+            .Ident(id) if id == "or" => false,
+            _ => fail Error.at(.SyntaxError, "expected 'and' or 'or' in condition", name, line, col),
+        }
+        pos += 1u64
+        ops.push(is_and)
+        atoms.push(parse_atom_condition(toks, mut pos, name, line, col)?)
+    }
+    // Fold right-to-left: pop rightmost atom as accumulator, then wrap right-to-left.
+    let acc: CondExpr = atoms.pop() catch {
+        NotFound {} => fail Error.at(.SyntaxError, "empty condition", name, line, col),
+    }
+    while ops.len() > 0u64 {
+        let is_and: bool = ops.pop() catch { NotFound {} => false }
+        let left: CondExpr = atoms.pop() catch {
+            NotFound {} => fail Error.at(.SyntaxError, "malformed condition", name, line, col),
+        }
+        if is_and {
+            acc = CondExpr.And { lhs: move left, rhs: move acc }
+        } else {
+            acc = CondExpr.Or { lhs: move left, rhs: move acc }
+        }
+    }
+    acc
+}
+
+// ============================================================================
+// Stage 4: Recursive-Descent Block & Tag Parser
+// ============================================================================
+
+@derive(Copy, Eq)
+priv enum StopKind {
+    None
+    If
+    Unless
+    Case
+    For
+    TableRow
+    Capture
+    IfChanged
+    Comment
+}
+
+priv fn split_tag_name_and_rest(inner: str) -> (str, str) {
+    let bs: [u8] = inner
+    let n: u64 = bs.len()
+    let i: u64 = 0u64
+    while i < n && is_ascii_ws(bs[i]) {
+        i += 1u64
+    }
+    let start: u64 = i
+    while i < n && !is_ascii_ws(bs[i]) {
+        i += 1u64
+    }
+    let tname: str = inner[start..i].clone()
+    let rest: str = if i < n { inner[i..n].clone() } else { "" }
+    (move tname, move rest)
+}
+
+priv fn expect_no_more_tokens(toks: [Tok], pos: u64, tag_name: str, name: Option<str>, line: u32, col: u32) fails { Error } {
+    if pos < toks.len() {
+        fail Error.at(.SyntaxError, "unexpected extra tokens in '$tag_name' tag", name, line, col)
+    }
+}
+
+priv fn expect_ident(toks: [Tok], mut pos: u64, what: str, name: Option<str>, line: u32, col: u32) -> str fails { Error } {
+    if pos >= toks.len() {
+        fail Error.at(.SyntaxError, "expected $what", name, line, col)
+    }
+    match toks[pos].kind {
+        .Ident(id) => {
+            pos += 1u64
+            id.clone()
+        }
+        _ => fail Error.at(.SyntaxError, "expected $what", name, line, col),
+    }
+}
+
+priv fn is_stop_tag(stop: StopKind, tname: str) -> bool {
+    match stop {
+        .None => false,
+        .If => tname == "elsif" || tname == "else" || tname == "endif",
+        .Unless => tname == "else" || tname == "elsif" || tname == "endunless",
+        .Case => tname == "when" || tname == "else" || tname == "endcase",
+        .For => tname == "else" || tname == "endfor",
+        .TableRow => tname == "endtablerow",
+        .Capture => tname == "endcapture",
+        .IfChanged => tname == "endifchanged",
+        .Comment => tname == "endcomment",
+    }
+}
+
+priv fn parse_block(items: Vec<RawItem>, mut pos: u64, name: Option<str>, stop: StopKind) -> Vec<Node> fails { Error } {
+    let nodes: Vec<Node> = []
+    let total: u64 = items.len()
+    while pos < total {
+        match items[pos] {
+            .Text { text, .. } => {
+                nodes.push(.Text(text.clone()))
+                pos += 1u64
+            }
+            .Output { inner, line, col } => {
+                pos += 1u64
+                let toks: Vec<Tok> = lex_inner(inner, name, line, col)?
+                if toks.is_empty() {
+                    // Empty `{{ }}` renders nothing in Liquid
+                    continue
+                }
+                let tpos: u64 = 0u64
+                let chain: FilterChain = parse_filter_chain(toks.view_of(), mut tpos, name, line, col)?
+                expect_no_more_tokens(toks.view_of(), tpos, "output", name, line, col)?
+                nodes.push(.Output(move chain))
+            }
+            .Tag { inner, line, col } => {
+                let (tname, rest): (str, str) = split_tag_name_and_rest(inner)
+                if tname.is_empty() {
+                    fail Error.at(.SyntaxError, "empty Liquid tag", name, line, col)
+                }
+                if is_stop_tag(stop, tname) {
+                    return nodes
+                }
+                pos += 1u64
+                if tname == "if" {
+                    let node: Node = parse_if_block(rest, items, mut pos, name, line, col)?
+                    nodes.push(move node)
+                } else if tname == "unless" {
+                    let node: Node = parse_unless_block(rest, items, mut pos, name, line, col)?
+                    nodes.push(move node)
+                } else if tname == "case" {
+                    let node: Node = parse_case_block(rest, items, mut pos, name, line, col)?
+                    nodes.push(move node)
+                } else if tname == "for" {
+                    let node: Node = parse_for_block(rest, items, mut pos, name, line, col)?
+                    nodes.push(move node)
+                } else if tname == "tablerow" {
+                    let node: Node = parse_tablerow_block(rest, items, mut pos, name, line, col)?
+                    nodes.push(move node)
+                } else if tname == "capture" {
+                    let node: Node = parse_capture_block(rest, items, mut pos, name, line, col)?
+                    nodes.push(move node)
+                } else if tname == "ifchanged" {
+                    let node: Node = parse_ifchanged_block(rest, items, mut pos, name, line, col)?
+                    nodes.push(move node)
+                } else if tname == "comment" {
+                    // Comment inside `{% liquid ... %}`
+                    let toks: Vec<Tok> = lex_inner(rest, name, line, col)?
+                    expect_no_more_tokens(toks.view_of(), 0u64, "comment", name, line, col)?
+                    let _ = parse_block(items, mut pos, name, .Comment)?
+                    if pos >= items.len() {
+                        fail Error.at(.UnclosedBlock, "unclosed comment block", name, line, col)
+                    }
+                    pos += 1u64
+                } else if tname == "assign" {
+                    let node: Node = parse_assign_tag(rest, name, line, col)?
+                    nodes.push(move node)
+                } else if tname == "echo" {
+                    let node: Node = parse_echo_tag(rest, name, line, col)?
+                    nodes.push(move node)
+                } else if tname == "increment" {
+                    let node: Node = parse_counter_tag(rest, true, name, line, col)?
+                    nodes.push(move node)
+                } else if tname == "decrement" {
+                    let node: Node = parse_counter_tag(rest, false, name, line, col)?
+                    nodes.push(move node)
+                } else if tname == "cycle" {
+                    let node: Node = parse_cycle_tag(rest, name, line, col)?
+                    nodes.push(move node)
+                } else if tname == "break" {
+                    let toks: Vec<Tok> = lex_inner(rest, name, line, col)?
+                    expect_no_more_tokens(toks.view_of(), 0u64, "break", name, line, col)?
+                    nodes.push(.Break { line, col })
+                } else if tname == "continue" {
+                    let toks: Vec<Tok> = lex_inner(rest, name, line, col)?
+                    expect_no_more_tokens(toks.view_of(), 0u64, "continue", name, line, col)?
+                    nodes.push(.Continue { line, col })
+                } else if tname == "include" {
+                    let node: Node = parse_partial_tag(rest, false, name, line, col)?
+                    nodes.push(move node)
+                } else if tname == "render" {
+                    let node: Node = parse_partial_tag(rest, true, name, line, col)?
+                    nodes.push(move node)
+                } else if tname == "else" || tname == "elsif" || tname == "when"
+                    || tname == "endif" || tname == "endunless" || tname == "endcase"
+                    || tname == "endfor" || tname == "endtablerow" || tname == "endcapture"
+                    || tname == "endifchanged" || tname == "endraw" || tname == "endcomment"
+                {
+                    fail Error.at(.UnexpectedTag, "unexpected tag '$tname'", name, line, col)
+                } else {
+                    fail Error.at(.UnknownTag, "unknown Liquid tag '$tname'", name, line, col)
+                }
+            }
+        }
+    }
+    nodes
+}
+
+priv fn parse_if_block(rest: str, items: Vec<RawItem>, mut pos: u64, name: Option<str>, line: u32, col: u32) -> Node fails { Error } {
+    let toks: Vec<Tok> = lex_inner(rest, name, line, col)?
+    let tpos: u64 = 0u64
+    let first_cond: CondExpr = parse_condition(toks.view_of(), mut tpos, name, line, col)?
+    let branches: Vec<IfBranch> = []
+    let else_body: Vec<Node> = []
+    let seen_else: bool = false
+
+    let first_body: Vec<Node> = parse_block(items, mut pos, name, .If)?
+    branches.push(IfBranch { cond: move first_cond, body: move first_body })
+
+    while pos < items.len() {
+        let (tname, trests, tline, tcol): (str, str, u32, u32) = match items[pos] {
+            .Tag { inner, line: tl, col: tc } => {
+                let (tn, tr) = split_tag_name_and_rest(inner)
+                (move tn, move tr, tl, tc)
+            }
+            _ => fail Error.at(.UnclosedBlock, "unclosed 'if' block", name, line, col),
+        }
+        pos += 1u64
+        if tname == "endif" {
+            let etoks: Vec<Tok> = lex_inner(trests, name, tline, tcol)?
+            expect_no_more_tokens(etoks.view_of(), 0u64, "endif", name, tline, tcol)?
+            return .If { branches: move branches, else_body: move else_body, line, col }
+        } else if tname == "elsif" {
+            if seen_else {
+                fail Error.at(.UnexpectedTag, "'elsif' after 'else' in 'if' block", name, tline, tcol)
+            }
+            let ctoks: Vec<Tok> = lex_inner(trests, name, tline, tcol)?
+            let cpos: u64 = 0u64
+            let c: CondExpr = parse_condition(ctoks.view_of(), mut cpos, name, tline, tcol)?
+            let b: Vec<Node> = parse_block(items, mut pos, name, .If)?
+            branches.push(IfBranch { cond: move c, body: move b })
+        } else if tname == "else" {
+            if seen_else {
+                fail Error.at(.UnexpectedTag, "duplicate 'else' in 'if' block", name, tline, tcol)
+            }
+            let etoks: Vec<Tok> = lex_inner(trests, name, tline, tcol)?
+            expect_no_more_tokens(etoks.view_of(), 0u64, "else", name, tline, tcol)?
+            seen_else = true
+            else_body = parse_block(items, mut pos, name, .If)?
+        } else {
+            fail Error.at(.UnexpectedTag, "unexpected tag '$tname' inside 'if' block", name, tline, tcol)
+        }
+    }
+    fail Error.at(.UnclosedBlock, "unclosed 'if' block (expected 'endif')", name, line, col)
+}
+
+priv fn parse_unless_block(rest: str, items: Vec<RawItem>, mut pos: u64, name: Option<str>, line: u32, col: u32) -> Node fails { Error } {
+    let toks: Vec<Tok> = lex_inner(rest, name, line, col)?
+    let tpos: u64 = 0u64
+    let cond: CondExpr = parse_condition(toks.view_of(), mut tpos, name, line, col)?
+    let body: Vec<Node> = parse_block(items, mut pos, name, .Unless)?
+    let else_body: Vec<Node> = []
+    let seen_else: bool = false
+
+    while pos < items.len() {
+        let (tname, trests, tline, tcol): (str, str, u32, u32) = match items[pos] {
+            .Tag { inner, line: tl, col: tc } => {
+                let (tn, tr) = split_tag_name_and_rest(inner)
+                (move tn, move tr, tl, tc)
+            }
+            _ => fail Error.at(.UnclosedBlock, "unclosed 'unless' block", name, line, col),
+        }
+        pos += 1u64
+        if tname == "endunless" {
+            let etoks: Vec<Tok> = lex_inner(trests, name, tline, tcol)?
+            expect_no_more_tokens(etoks.view_of(), 0u64, "endunless", name, tline, tcol)?
+            return .Unless { cond: move cond, body: move body, else_body: move else_body, line, col }
+        } else if tname == "else" {
+            if seen_else {
+                fail Error.at(.UnexpectedTag, "duplicate 'else' in 'unless' block", name, tline, tcol)
+            }
+            let etoks: Vec<Tok> = lex_inner(trests, name, tline, tcol)?
+            expect_no_more_tokens(etoks.view_of(), 0u64, "else", name, tline, tcol)?
+            seen_else = true
+            else_body = parse_block(items, mut pos, name, .Unless)?
+        } else if tname == "elsif" {
+            // Support `unless ... elsif ... else ... endunless` cleanly by nesting an `If` in `else_body`
+            if seen_else {
+                fail Error.at(.UnexpectedTag, "'elsif' after 'else' in 'unless' block", name, tline, tcol)
+            }
+            let ctoks: Vec<Tok> = lex_inner(trests, name, tline, tcol)?
+            let cpos: u64 = 0u64
+            let econd: CondExpr = parse_condition(ctoks.view_of(), mut cpos, name, tline, tcol)?
+            let ebody: Vec<Node> = parse_block(items, mut pos, name, .Unless)?
+            let extra_branches: Vec<IfBranch> = [IfBranch { cond: move econd, body: move ebody }]
+            let inner_else: Vec<Node> = []
+            while pos < items.len() {
+                let (tn2, tr2, tl2, tc2): (str, str, u32, u32) = match items[pos] {
+                    .Tag { inner, line: tl, col: tc } => {
+                        let (tn, tr) = split_tag_name_and_rest(inner)
+                        (move tn, move tr, tl, tc)
+                    }
+                    _ => fail Error.at(.UnclosedBlock, "unclosed 'unless' block", name, line, col),
+                }
+                pos += 1u64
+                if tn2 == "endunless" {
+                    let etoks2: Vec<Tok> = lex_inner(tr2, name, tl2, tc2)?
+                    expect_no_more_tokens(etoks2.view_of(), 0u64, "endunless", name, tl2, tc2)?
+                    let nested_if: Node = .If { branches: move extra_branches, else_body: move inner_else, line: tline, col: tcol }
+                    let wrapped: Vec<Node> = [move nested_if]
+                    return .Unless { cond: move cond, body: move body, else_body: move wrapped, line, col }
+                } else if tn2 == "elsif" {
+                    if seen_else {
+                        fail Error.at(.UnexpectedTag, "'elsif' after 'else' in 'unless' block", name, tl2, tc2)
+                    }
+                    let ctoks2: Vec<Tok> = lex_inner(tr2, name, tl2, tc2)?
+                    let cpos2: u64 = 0u64
+                    let ec2: CondExpr = parse_condition(ctoks2.view_of(), mut cpos2, name, tl2, tc2)?
+                    let eb2: Vec<Node> = parse_block(items, mut pos, name, .Unless)?
+                    extra_branches.push(IfBranch { cond: move ec2, body: move eb2 })
+                } else if tn2 == "else" {
+                    if seen_else {
+                        fail Error.at(.UnexpectedTag, "duplicate 'else' in 'unless' block", name, tl2, tc2)
+                    }
+                    let etoks2: Vec<Tok> = lex_inner(tr2, name, tl2, tc2)?
+                    expect_no_more_tokens(etoks2.view_of(), 0u64, "else", name, tl2, tc2)?
+                    seen_else = true
+                    inner_else = parse_block(items, mut pos, name, .Unless)?
+                } else {
+                    fail Error.at(.UnexpectedTag, "unexpected tag '$tn2' inside 'unless' block", name, tl2, tc2)
+                }
+            }
+            fail Error.at(.UnclosedBlock, "unclosed 'unless' block (expected 'endunless')", name, line, col)
+        } else {
+            fail Error.at(.UnexpectedTag, "unexpected tag '$tname' inside 'unless' block", name, tline, tcol)
+        }
+    }
+    fail Error.at(.UnclosedBlock, "unclosed 'unless' block (expected 'endunless')", name, line, col)
+}
+
+priv fn parse_case_block(rest: str, items: Vec<RawItem>, mut pos: u64, name: Option<str>, line: u32, col: u32) -> Node fails { Error } {
+    let toks: Vec<Tok> = lex_inner(rest, name, line, col)?
+    let tpos: u64 = 0u64
+    let target: Expr = parse_expr(toks.view_of(), mut tpos, name, line, col)?
+    expect_no_more_tokens(toks.view_of(), tpos, "case", name, line, col)?
+
+    let whens: Vec<WhenBranch> = []
+    let else_body: Vec<Node> = []
+    let seen_else: bool = false
+
+    // Skip any whitespace/text before the first `when` (still parses tags so unknown tags fail cleanly!)
+    let _ = parse_block(items, mut pos, name, .Case)?
+
+    while pos < items.len() {
+        let (tname, trests, tline, tcol): (str, str, u32, u32) = match items[pos] {
+            .Tag { inner, line: tl, col: tc } => {
+                let (tn, tr) = split_tag_name_and_rest(inner)
+                (move tn, move tr, tl, tc)
+            }
+            _ => fail Error.at(.UnclosedBlock, "unclosed 'case' block", name, line, col),
+        }
+        pos += 1u64
+        if tname == "endcase" {
+            let etoks: Vec<Tok> = lex_inner(trests, name, tline, tcol)?
+            expect_no_more_tokens(etoks.view_of(), 0u64, "endcase", name, tline, tcol)?
+            return .Case { target: move target, whens: move whens, else_body: move else_body, line, col }
+        } else if tname == "when" {
+            if seen_else {
+                fail Error.at(.UnexpectedTag, "'when' after 'else' in 'case' block", name, tline, tcol)
+            }
+            let wtoks: Vec<Tok> = lex_inner(trests, name, tline, tcol)?
+            let wpos: u64 = 0u64
+            let vals: Vec<Expr> = []
+            vals.push(parse_expr(wtoks.view_of(), mut wpos, name, tline, tcol)?)
+            while wpos < wtoks.len() {
+                let sep_ok: bool = match wtoks[wpos].kind {
+                    .Comma => true,
+                    .Ident(id) => id == "or",
+                    _ => false,
+                }
+                if !sep_ok {
+                    fail Error.at(.SyntaxError, "expected ',' or 'or' between 'when' values", name, tline, tcol)
+                }
+                wpos += 1u64
+                vals.push(parse_expr(wtoks.view_of(), mut wpos, name, tline, tcol)?)
+            }
+            let wbody: Vec<Node> = parse_block(items, mut pos, name, .Case)?
+            whens.push(WhenBranch { values: move vals, body: move wbody })
+        } else if tname == "else" {
+            if seen_else {
+                fail Error.at(.UnexpectedTag, "duplicate 'else' in 'case' block", name, tline, tcol)
+            }
+            let etoks: Vec<Tok> = lex_inner(trests, name, tline, tcol)?
+            expect_no_more_tokens(etoks.view_of(), 0u64, "else", name, tline, tcol)?
+            seen_else = true
+            else_body = parse_block(items, mut pos, name, .Case)?
+        } else {
+            fail Error.at(.UnexpectedTag, "unexpected tag '$tname' inside 'case' block", name, tline, tcol)
+        }
+    }
+    fail Error.at(.UnclosedBlock, "unclosed 'case' block (expected 'endcase')", name, line, col)
+}
+
+priv fn parse_for_block(rest: str, items: Vec<RawItem>, mut pos: u64, name: Option<str>, line: u32, col: u32) -> Node fails { Error } {
+    let toks: Vec<Tok> = lex_inner(rest, name, line, col)?
+    let tpos: u64 = 0u64
+    let var_name: str = expect_ident(toks.view_of(), mut tpos, "loop variable identifier", name, line, col)?
+    let in_kw: str = expect_ident(toks.view_of(), mut tpos, "'in'", name, line, col)?
+    if in_kw != "in" {
+        fail Error.at(.SyntaxError, "expected 'in' in 'for' tag", name, line, col)
+    }
+    let src_start_tok: u64 = tpos
+    let source: Expr = parse_expr(toks.view_of(), mut tpos, name, line, col)?
+    let src_end_tok: u64 = tpos
+    // Build stable key for `offset: continue`
+    let key_b = std.text.Builder.with_capacity(32u64)
+    key_b.push_str(var_name)
+    key_b.push_byte('-')
+    let ki: u64 = src_start_tok
+    while ki < src_end_tok {
+        key_b.push_str(toks[ki].raw)
+        ki += 1u64
+    }
+    let source_key: str = key_b.finish()
+
+    let limit: Option<Expr> = .None
+    let offset: OffsetSpec = .None
+    let reversed: bool = false
+
+    while tpos < toks.len() {
+        if toks[tpos].kind is .Comma {
+            tpos += 1u64
+            continue
+        }
+        let pname: str = expect_ident(toks.view_of(), mut tpos, "'limit', 'offset', or 'reversed'", name, line, col)?
+        if pname == "reversed" {
+            reversed = true
+        } else if pname == "limit" {
+            if tpos >= toks.len() || !(toks[tpos].kind is .Colon) {
+                fail Error.at(.SyntaxError, "expected ':' after 'limit'", name, line, col)
+            }
+            tpos += 1u64
+            let le: Expr = parse_expr(toks.view_of(), mut tpos, name, line, col)?
+            limit = .Some(move le)
+        } else if pname == "offset" {
+            if tpos >= toks.len() || !(toks[tpos].kind is .Colon) {
+                fail Error.at(.SyntaxError, "expected ':' after 'offset'", name, line, col)
+            }
+            tpos += 1u64
+            if tpos < toks.len() && toks[tpos].kind is .Ident(id) && id == "continue" {
+                tpos += 1u64
+                offset = .Continue
+            } else {
+                let oe: Expr = parse_expr(toks.view_of(), mut tpos, name, line, col)?
+                offset = .Expr(move oe)
+            }
+        } else {
+            fail Error.at(.SyntaxError, "unexpected parameter '$pname' in 'for' tag", name, line, col)
+        }
+    }
+
+    let body: Vec<Node> = parse_block(items, mut pos, name, .For)?
+    let else_body: Vec<Node> = []
+    let seen_else: bool = false
+
+    while pos < items.len() {
+        let (tname, trests, tline, tcol): (str, str, u32, u32) = match items[pos] {
+            .Tag { inner, line: tl, col: tc } => {
+                let (tn, tr) = split_tag_name_and_rest(inner)
+                (move tn, move tr, tl, tc)
+            }
+            _ => fail Error.at(.UnclosedBlock, "unclosed 'for' block", name, line, col),
+        }
+        pos += 1u64
+        if tname == "endfor" {
+            let etoks: Vec<Tok> = lex_inner(trests, name, tline, tcol)?
+            expect_no_more_tokens(etoks.view_of(), 0u64, "endfor", name, tline, tcol)?
+            return .For {
+                var: move var_name,
+                source: move source,
+                source_key: move source_key,
+                limit: move limit,
+                offset: move offset,
+                reversed,
+                body: move body,
+                else_body: move else_body,
+                line,
+                col,
+            }
+        } else if tname == "else" {
+            if seen_else {
+                fail Error.at(.UnexpectedTag, "duplicate 'else' in 'for' block", name, tline, tcol)
+            }
+            let etoks: Vec<Tok> = lex_inner(trests, name, tline, tcol)?
+            expect_no_more_tokens(etoks.view_of(), 0u64, "else", name, tline, tcol)?
+            seen_else = true
+            else_body = parse_block(items, mut pos, name, .For)?
+        } else {
+            fail Error.at(.UnexpectedTag, "unexpected tag '$tname' inside 'for' block", name, tline, tcol)
+        }
+    }
+    fail Error.at(.UnclosedBlock, "unclosed 'for' block (expected 'endfor')", name, line, col)
+}
+
+priv fn parse_tablerow_block(rest: str, items: Vec<RawItem>, mut pos: u64, name: Option<str>, line: u32, col: u32) -> Node fails { Error } {
+    let toks: Vec<Tok> = lex_inner(rest, name, line, col)?
+    let tpos: u64 = 0u64
+    let var_name: str = expect_ident(toks.view_of(), mut tpos, "tablerow variable identifier", name, line, col)?
+    let in_kw: str = expect_ident(toks.view_of(), mut tpos, "'in'", name, line, col)?
+    if in_kw != "in" {
+        fail Error.at(.SyntaxError, "expected 'in' in 'tablerow' tag", name, line, col)
+    }
+    let source: Expr = parse_expr(toks.view_of(), mut tpos, name, line, col)?
+    let cols: Option<Expr> = .None
+    let limit: Option<Expr> = .None
+    let offset: Option<Expr> = .None
+
+    while tpos < toks.len() {
+        if toks[tpos].kind is .Comma {
+            tpos += 1u64
+            continue
+        }
+        let pname: str = expect_ident(toks.view_of(), mut tpos, "'cols', 'limit', or 'offset'", name, line, col)?
+        if tpos >= toks.len() || !(toks[tpos].kind is .Colon) {
+            fail Error.at(.SyntaxError, "expected ':' after '$pname'", name, line, col)
+        }
+        tpos += 1u64
+        let pe: Expr = parse_expr(toks.view_of(), mut tpos, name, line, col)?
+        if pname == "cols" {
+            cols = .Some(move pe)
+        } else if pname == "limit" {
+            limit = .Some(move pe)
+        } else if pname == "offset" {
+            offset = .Some(move pe)
+        } else {
+            fail Error.at(.SyntaxError, "unexpected parameter '$pname' in 'tablerow' tag", name, line, col)
+        }
+    }
+
+    let body: Vec<Node> = parse_block(items, mut pos, name, .TableRow)?
+    if pos >= items.len() {
+        fail Error.at(.UnclosedBlock, "unclosed 'tablerow' block (expected 'endtablerow')", name, line, col)
+    }
+    let (tname, trests, tline, tcol): (str, str, u32, u32) = match items[pos] {
+        .Tag { inner, line: tl, col: tc } => {
+            let (tn, tr) = split_tag_name_and_rest(inner)
+            (move tn, move tr, tl, tc)
+        }
+        _ => fail Error.at(.UnclosedBlock, "unclosed 'tablerow' block", name, line, col),
+    }
+    pos += 1u64
+    if tname != "endtablerow" {
+        fail Error.at(.UnexpectedTag, "expected 'endtablerow', found '$tname'", name, tline, tcol)
+    }
+    let etoks: Vec<Tok> = lex_inner(trests, name, tline, tcol)?
+    expect_no_more_tokens(etoks.view_of(), 0u64, "endtablerow", name, tline, tcol)?
+    .TableRow {
+        var: move var_name,
+        source: move source,
+        cols: move cols,
+        limit: move limit,
+        offset: move offset,
+        body: move body,
+        line,
+        col,
+    }
+}
+
+priv fn parse_capture_block(rest: str, items: Vec<RawItem>, mut pos: u64, name: Option<str>, line: u32, col: u32) -> Node fails { Error } {
+    let toks: Vec<Tok> = lex_inner(rest, name, line, col)?
+    let tpos: u64 = 0u64
+    let var_name: str = expect_ident(toks.view_of(), mut tpos, "capture variable name", name, line, col)?
+    expect_no_more_tokens(toks.view_of(), tpos, "capture", name, line, col)?
+
+    let body: Vec<Node> = parse_block(items, mut pos, name, .Capture)?
+    if pos >= items.len() {
+        fail Error.at(.UnclosedBlock, "unclosed 'capture' block (expected 'endcapture')", name, line, col)
+    }
+    let (tname, trests, tline, tcol): (str, str, u32, u32) = match items[pos] {
+        .Tag { inner, line: tl, col: tc } => {
+            let (tn, tr) = split_tag_name_and_rest(inner)
+            (move tn, move tr, tl, tc)
+        }
+        _ => fail Error.at(.UnclosedBlock, "unclosed 'capture' block", name, line, col),
+    }
+    pos += 1u64
+    if tname != "endcapture" {
+        fail Error.at(.UnexpectedTag, "expected 'endcapture', found '$tname'", name, tline, tcol)
+    }
+    let etoks: Vec<Tok> = lex_inner(trests, name, tline, tcol)?
+    expect_no_more_tokens(etoks.view_of(), 0u64, "endcapture", name, tline, tcol)?
+    .Capture { name: move var_name, body: move body, line, col }
+}
+
+priv fn parse_ifchanged_block(rest: str, items: Vec<RawItem>, mut pos: u64, name: Option<str>, line: u32, col: u32) -> Node fails { Error } {
+    let toks: Vec<Tok> = lex_inner(rest, name, line, col)?
+    expect_no_more_tokens(toks.view_of(), 0u64, "ifchanged", name, line, col)?
+
+    let body: Vec<Node> = parse_block(items, mut pos, name, .IfChanged)?
+    if pos >= items.len() {
+        fail Error.at(.UnclosedBlock, "unclosed 'ifchanged' block (expected 'endifchanged')", name, line, col)
+    }
+    let (tname, trests, tline, tcol): (str, str, u32, u32) = match items[pos] {
+        .Tag { inner, line: tl, col: tc } => {
+            let (tn, tr) = split_tag_name_and_rest(inner)
+            (move tn, move tr, tl, tc)
+        }
+        _ => fail Error.at(.UnclosedBlock, "unclosed 'ifchanged' block", name, line, col),
+    }
+    pos += 1u64
+    if tname != "endifchanged" {
+        fail Error.at(.UnexpectedTag, "expected 'endifchanged', found '$tname'", name, tline, tcol)
+    }
+    let etoks: Vec<Tok> = lex_inner(trests, name, tline, tcol)?
+    expect_no_more_tokens(etoks.view_of(), 0u64, "endifchanged", name, tline, tcol)?
+    .IfChanged { body: move body, line, col }
+}
+
+priv fn parse_assign_tag(rest: str, name: Option<str>, line: u32, col: u32) -> Node fails { Error } {
+    let toks: Vec<Tok> = lex_inner(rest, name, line, col)?
+    let tpos: u64 = 0u64
+    let var_name: str = expect_ident(toks.view_of(), mut tpos, "variable name in 'assign'", name, line, col)?
+    if tpos >= toks.len() || !(toks[tpos].kind is .Eq) {
+        fail Error.at(.SyntaxError, "expected '=' in 'assign' tag", name, line, col)
+    }
+    tpos += 1u64
+    let chain: FilterChain = parse_filter_chain(toks.view_of(), mut tpos, name, line, col)?
+    expect_no_more_tokens(toks.view_of(), tpos, "assign", name, line, col)?
+    .Assign { name: move var_name, value: move chain, line, col }
+}
+
+priv fn parse_echo_tag(rest: str, name: Option<str>, line: u32, col: u32) -> Node fails { Error } {
+    let toks: Vec<Tok> = lex_inner(rest, name, line, col)?
+    if toks.is_empty() {
+        return .Text("")
+    }
+    let tpos: u64 = 0u64
+    let chain: FilterChain = parse_filter_chain(toks.view_of(), mut tpos, name, line, col)?
+    expect_no_more_tokens(toks.view_of(), tpos, "echo", name, line, col)?
+    .Output(move chain)
+}
+
+priv fn parse_counter_tag(rest: str, is_inc: bool, name: Option<str>, line: u32, col: u32) -> Node fails { Error } {
+    let toks: Vec<Tok> = lex_inner(rest, name, line, col)?
+    let tpos: u64 = 0u64
+    let var_name: str = if toks.is_empty() {
+        ""
+    } else {
+        expect_ident(toks.view_of(), mut tpos, "counter identifier", name, line, col)?
+    }
+    expect_no_more_tokens(toks.view_of(), tpos, if is_inc { "increment" } else { "decrement" }, name, line, col)?
+    if is_inc {
+        .Increment { name: move var_name, line, col }
+    } else {
+        .Decrement { name: move var_name, line, col }
+    }
+}
+
+priv fn parse_cycle_tag(rest: str, name: Option<str>, line: u32, col: u32) -> Node fails { Error } {
+    let toks: Vec<Tok> = lex_inner(rest, name, line, col)?
+    let tpos: u64 = 0u64
+    if toks.is_empty() {
+        fail Error.at(.SyntaxError, "expected arguments in 'cycle' tag", name, line, col)
+    }
+    let group: Option<Expr> = .None
+    let values: Vec<Expr> = []
+    let key_b = std.text.Builder.with_capacity(32u64)
+
+    let first_start: u64 = tpos
+    let first: Expr = parse_expr(toks.view_of(), mut tpos, name, line, col)?
+    let first_end: u64 = tpos
+    if tpos < toks.len() && toks[tpos].kind is .Colon {
+        tpos += 1u64
+        group = .Some(move first)
+    } else {
+        let ki: u64 = first_start
+        while ki < first_end {
+            key_b.push_str(toks[ki].raw)
+            ki += 1u64
+        }
+        values.push(move first)
+        if tpos < toks.len() {
+            if !(toks[tpos].kind is .Comma) {
+                fail Error.at(.SyntaxError, "expected ',' or ':' in 'cycle' tag", name, line, col)
+            }
+            tpos += 1u64
+        }
+    }
+
+    while tpos < toks.len() {
+        let item_start: u64 = tpos
+        let item: Expr = parse_expr(toks.view_of(), mut tpos, name, line, col)?
+        let item_end: u64 = tpos
+        if !values.is_empty() {
+            key_b.push_byte('-')
+        }
+        let ki: u64 = item_start
+        while ki < item_end {
+            key_b.push_str(toks[ki].raw)
+            ki += 1u64
+        }
+        values.push(move item)
+        if tpos < toks.len() {
+            if !(toks[tpos].kind is .Comma) {
+                fail Error.at(.SyntaxError, "expected ',' between 'cycle' items", name, line, col)
+            }
+            tpos += 1u64
+        }
+    }
+
+    if values.is_empty() {
+        fail Error.at(.SyntaxError, "'cycle' tag requires at least one item", name, line, col)
+    }
+
+    .Cycle {
+        group: move group,
+        default_key: key_b.finish(),
+        values: move values,
+        line,
+        col,
+    }
+}
+
+priv fn parse_partial_tag(rest: str, is_render: bool, name: Option<str>, line: u32, col: u32) -> Node fails { Error } {
+    let tag_label: str = if is_render { "render" } else { "include" }
+    let toks: Vec<Tok> = lex_inner(rest, name, line, col)?
+    let tpos: u64 = 0u64
+    let partial: Expr = parse_expr(toks.view_of(), mut tpos, name, line, col)?
+    // Per Shopify spec, `render` requires a string literal partial name (variables disallowed);
+    // `include` allows string literals or variable expressions.
+    if is_render {
+        if !(partial is .String(_)) {
+            fail Error.at(.SyntaxError, "'render' requires a string literal partial name", name, line, col)
+        }
+    }
+
+    let mode: PartialMode = .Plain
+    if tpos < toks.len() {
+        if toks[tpos].kind is .Ident(kw) && (kw == "with" || kw == "for") {
+            let is_for: bool = kw == "for"
+            tpos += 1u64
+            let target_expr: Expr = parse_expr(toks.view_of(), mut tpos, name, line, col)?
+            let alias: Option<str> = .None
+            if tpos < toks.len() && toks[tpos].kind is .Ident(akw) && akw == "as" {
+                tpos += 1u64
+                let aname: str = expect_ident(toks.view_of(), mut tpos, "alias identifier after 'as'", name, line, col)?
+                alias = .Some(move aname)
+            }
+            if is_for {
+                mode = .For { range: move target_expr, alias: move alias }
+            } else {
+                mode = .With { expr: move target_expr, alias: move alias }
+            }
+        }
+    }
+
+    let vars: Vec<NamedExpr> = []
+    // For `render`, named args are introduced by `,`; for `include`, `,` after partial name is optional.
+    if tpos < toks.len() {
+        if toks[tpos].kind is .Comma {
+            tpos += 1u64
+        } else if is_render {
+            fail Error.at(.SyntaxError, "expected ',' before arguments in 'render' tag", name, line, col)
+        }
+    }
+    while tpos < toks.len() {
+        let kname: str = expect_ident(toks.view_of(), mut tpos, "variable name in '$tag_label' tag", name, line, col)?
+        if tpos >= toks.len() || !(toks[tpos].kind is .Colon) {
+            fail Error.at(.SyntaxError, "expected ':' after '$kname' in '$tag_label' tag", name, line, col)
+        }
+        tpos += 1u64
+        let vexpr: Expr = parse_expr(toks.view_of(), mut tpos, name, line, col)?
+        vars.push(NamedExpr { key: move kname, value: move vexpr })
+        if tpos < toks.len() {
+            if toks[tpos].kind is .Comma {
+                tpos += 1u64
+            } else if is_render {
+                fail Error.at(.SyntaxError, "expected ',' between arguments in 'render' tag", name, line, col)
+            }
+        }
+    }
+
+    if is_render {
+        .Render { partial: move partial, mode: move mode, vars: move vars, line, col }
+    } else {
+        .Include { partial: move partial, mode: move mode, vars: move vars, line, col }
+    }
+}

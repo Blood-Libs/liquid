@@ -1,0 +1,219 @@
+/// Comprehensive tests for all ~45 standard Shopify Liquid filters,
+/// pure strftime `date` formatting, zero-alloc HTML escape fast path, and custom `FilterProvider`.
+namespace liquid
+
+priv fn must_f(src: str, json: str) -> str needs { std.r#test.Asserts } {
+    render_json(src, json) catch {
+        e => {
+            std.r#test.fail_msg("filter test failed for '$src': ${std.text.show(e)}")
+            ""
+        }
+    }
+}
+
+test "string filters: append, prepend, case, strip, newlines, remove, replace" {
+    assert must_f("{{ 'sam' | append: 'son' }}", "{}") == "samson"
+    assert must_f("{{ nil | append: 'cat' }}", "{}") == "cat"
+    assert must_f("{{ 'barbar' | prepend: 'foo' }}", "{}") == "foobarbar"
+    assert must_f("{{ 'Testing' | downcase }}", "{}") == "testing"
+    assert must_f("{{ nil | downcase }}", "{}") == ""
+    assert must_f("{{ 'Testing' | upcase }}", "{}") == "TESTING"
+    assert must_f("{{ 'hello world 21' | capitalize }}", "{}") == "Hello world 21"
+    assert must_f("{{ 'über ètat' | capitalize }}", "{}") == "Über ètat"
+    assert must_f("{{ 'ßß' | capitalize }}", "{}") == "SSß"
+
+    assert must_f("{{ s | lstrip }}", "{\"s\": \"  \\t\\n test  \"}") == "test  "
+    assert must_f("{{ s | rstrip }}", "{\"s\": \"  test \\t\\n \"}") == "  test"
+    assert must_f("{{ s | strip }}", "{\"s\": \"  \\t\\n test \\r\\n \"}") == "test"
+    assert must_f("{{ s | strip_newlines }}", "{\"s\": \"\\nHello\\r\\nthere\\n\"}") == "Hellothere"
+    assert must_f("{{ s | newline_to_br }}", "{\"s\": \"\\nHello\\nWorld\\n\"}") == "<br />\nHello<br />\nWorld<br />\n"
+    assert must_f("{{ s | newline_to_br }}", "{\"s\": \"a\\r\\nb\"}") == "a<br />\nb"
+
+    assert must_f("{{ 'barbar' | remove: 'bar' }}", "{}") == ""
+    assert must_f("{{ 'barbar' | remove: 'a' }}", "{}") == "brbr"
+    assert must_f("{{ 'barbar' | remove_first: 'bar' }}", "{}") == "bar"
+    assert must_f("{{ 'a-b-a-b' | remove_last: 'a' }}", "{}") == "a-b--b"
+    assert must_f("{{ 'barbar' | replace: 'bar', 'foo' }}", "{}") == "foofoo"
+    assert must_f("{{ 'barxoxo' | replace_first: 'xo', 'foo' }}", "{}") == "barfooxo"
+    assert must_f("{{ 'barxoxo' | replace_last: 'xo', 'foo' }}", "{}") == "barxofoo"
+    assert must_f("{{ 'a|b' | replace: '|', '-' }}", "{}") == "a-b"
+}
+
+test "HTML & URL filters: escape, h, escape_once, strip_html, url_encode, url_decode" {
+    assert must_f("{{ \"Have you read 'James & the Giant Peach'?\" | escape }}", "{}")
+        == "Have you read &#39;James &amp; the Giant Peach&#39;?"
+    assert must_f("{{ '<strong>' | h }}", "{}") == "&lt;strong&gt;"
+    assert must_f("{{ 'word¹ <br> word¹' | escape }}", "{}") == "word¹ &lt;br&gt; word¹"
+    assert must_f("{{ nil | escape }}", "{}") == ""
+    assert must_f("{{ '1 < 2 & 3' | escape_once }}", "{}") == "1 &lt; 2 &amp; 3"
+    assert must_f("{{ '&lt;strong&gt;Hulk</strong>' | escape_once }}", "{}") == "&lt;strong&gt;Hulk&lt;/strong&gt;"
+    assert must_f("{{ '&lt;&gt;&amp;&#39;&quot;&xyz;' | escape_once }}", "{}") == "&lt;&gt;&amp;&#39;&quot;&amp;xyz;"
+
+    assert must_f("{{ s | strip_html }}", "{\"s\": \"<script type=\\\"text/javascript\\\">alert('Hi!');</script>\"}") == ""
+    assert must_f("{{ s | strip_html }}", "{\"s\": \"<SCRIPT>x</SCRIPT><STYLE>y</STYLE><!--\\ncomment\\n--><p\\nclass='a'>test</p>\"}") == "test"
+
+    assert must_f("{{ 'foo bar' | url_encode }}", "{}") == "foo%20bar"
+    assert must_f("{{ 'foo+1@example.com' | url_encode }}", "{}") == "foo%2B1%40example.com"
+    assert must_f("{{ 'foo+bar' | url_decode }}", "{}") == "foo bar"
+    assert must_f("{{ 'foo%20bar' | url_decode }}", "{}") == "foo bar"
+    assert must_f("{{ 'foo%2B1%40example.com' | url_decode }}", "{}") == "foo+1@example.com"
+}
+
+test "slice, split, truncate (graphemes), and truncatewords" {
+    // slice on strings
+    assert must_f("{{ 'foobar' | slice: 1, 3 }}", "{}") == "oob"
+    assert must_f("{{ 'foobar' | slice: 1, 1000 }}", "{}") == "oobar"
+    assert must_f("{{ 'foobar' | slice: 1, 0 }}", "{}") == ""
+    assert must_f("{{ 'foobar' | slice: 4 }}", "{}") == "a"
+    assert must_f("{{ 'foobar' | slice: -2, 2 }}", "{}") == "ar"
+    assert must_f("{{ 'foobar' | slice: -1 }}", "{}") == "r"
+    assert must_f("{{ 'foobar' | slice: 100, 10 }}", "{}") == ""
+    assert must_f("{{ 'foobar' | slice: -100, 10 }}", "{}") == ""
+    assert must_f("{{ 'foobar' | slice: '1', '3' }}", "{}") == "oob"
+    assert must_f("{{ nil | slice: 0 }}", "{}") == ""
+    // slice on arrays
+    let arr: str = "{\"a\": [\"f\", \"o\", \"o\", \"b\", \"a\", \"r\"]}"
+    assert must_f("{{ a | slice: 1, 3 | join: '' }}", arr) == "oob"
+    assert must_f("{{ a | slice: -2, 2 | join: '' }}", arr) == "ar"
+    assert must_f("{{ a | slice: -1 | join: '' }}", arr) == "r"
+    assert must_f("{{ a | slice: 1, 0 | size }}", arr) == "0"
+    assert must_f("{{ a | slice: -100, 10 | size }}", arr) == "0"
+
+    // split
+    assert must_f("{{ '12~34' | split: '~' | join: ',' }}", "{}") == "12,34"
+    assert must_f("{{ 'a, b, c' | split: ', ' | size }}", "{}") == "3"
+    assert must_f("{{ '' | split: ',' | size }}", "{}") == "0"
+    assert must_f("{{ 'abc' | split: '' | join: '-' }}", "{}") == "a-b-c"
+
+    // truncate (including Unicode grapheme clusters & CJK)
+    assert must_f("{{ 'Ground control to Major Tom.' | truncate: 20 }}", "{}") == "Ground control to..."
+    assert must_f("{{ 'Ground control to Major Tom.' | truncate: 25, ', and so on' }}", "{}") == "Ground control, and so on"
+    assert must_f("{{ 'Ground control to Major Tom.' | truncate: 20, '' }}", "{}") == "Ground control to Ma"
+    assert must_f("{{ '1234567890' | truncate: 0 }}", "{}") == "..."
+    assert must_f("{{ '测试测试测试测试' | truncate: 5 }}", "{}") == "测试..."
+    assert must_f("{{ s | truncate: 20 }}", "{\"s\": \"Here is an a\\u0310, e\\u0301, and o\\u0308\\u0332.\"}") == "Here is an a\u{310}, e\u{301}, ..."
+    assert must_f("{{ 'Here is a RUST: 🇷🇺🇸🇹.' | truncate: 20 }}", "{}") == "Here is a RUST: 🇷🇺🇸🇹."
+    assert must_f("{{ 'Here is a RUST: 🇷🇺🇸🇹!!!' | truncate: 20 }}", "{}") == "Here is a RUST: 🇷🇺..."
+
+    // truncatewords
+    assert must_f("{{ 'one two three' | truncatewords: 2 }}", "{}") == "one two..."
+    assert must_f("{{ 'one two three' | truncatewords: 2, '--' }}", "{}") == "one two--"
+    assert must_f("{{ 'one two three' | truncatewords: 4 }}", "{}") == "one two three"
+    assert must_f("{{ 'one two three' | truncatewords: 0 }}", "{}") == "..."
+    assert must_f("{{ '' | truncatewords: 1 }}", "{}") == ""
+}
+
+test "array filters: compact, concat, first, last, join, map, reverse, sort, sort_natural, uniq, where, size" {
+    assert must_f("{{ a | size }}", "{\"a\": [1, 2, 3]}") == "3"
+    assert must_f("{{ a | first }}-{{ a | last }}", "{\"a\": [10, 20, 30]}") == "10-30"
+    assert must_f("{{ 'hello' | first }}-{{ 'hello' | last }}", "{}") == "h-o"
+    assert must_f("{{ a | join }}", "{\"a\": [\"a\", \"b\", \"c\"]}") == "a b c"
+    assert must_f("{{ a | join: ', ' }}", "{\"a\": [\"a\", 1, \"c\"]}") == "a, 1, c"
+    assert must_f("{{ a | reverse | join: ',' }}", "{\"a\": [1, 2, 3]}") == "3,2,1"
+    assert must_f("{{ a | concat: b | join: ',' }}", "{\"a\": [1, 2], \"b\": [3, \"x\"]}") == "1,2,3,x"
+    assert must_f("{{ a | compact | join: ',' }}", "{\"a\": [1, null, 2, null, 3]}") == "1,2,3"
+    assert must_f("{{ a | uniq | join: ',' }}", "{\"a\": [\"ants\", \"bugs\", \"bees\", \"bugs\", \"ants\"]}") == "ants,bugs,bees"
+
+    // sort & sort_natural (with nils last!)
+    assert must_f("{{ a | sort | join: ',' }}", "{\"a\": [\"Z\", \"b\", \"c\", \"a\"]}") == "Z,a,b,c"
+    assert must_f("{{ a | sort_natural | join: ',' }}", "{\"a\": [\"Z\", \"b\", \"c\", \"a\"]}") == "a,b,c,Z"
+    assert must_f("{{ a | sort | join: ',' }}", "{\"a\": [null, 4, 2, 1, 3]}") == "1,2,3,4,"
+
+    let items_json: str = "{\"items\": [{\"name\": \"b\", \"price\": 20, \"ok\": true}, {\"name\": \"A\", \"ok\": false}, {\"name\": \"c\", \"price\": 5, \"ok\": true}]}"
+    assert must_f("{{ items | map: 'name' | join: ',' }}", items_json) == "b,A,c"
+    assert must_f("{{ items | compact: 'price' | map: 'name' | join: ',' }}", items_json) == "b,c"
+    assert must_f("{{ items | sort: 'price' | map: 'name' | join: ',' }}", items_json) == "c,b,A"
+    assert must_f("{{ items | sort_natural: 'name' | map: 'name' | join: ',' }}", items_json) == "A,b,c"
+    assert must_f("{{ items | where: 'ok' | map: 'name' | join: ',' }}", items_json) == "b,c"
+    assert must_f("{{ items | where: 'ok', false | map: 'name' | join: ',' }}", items_json) == "A"
+    assert must_f("{{ items | where: 'price', 5 | map: 'name' | join: ',' }}", items_json) == "c"
+    assert must_f("{{ obj | where: 'a', 'ok' | size }}", "{\"obj\": {\"a\": \"ok\"}}") == "1"
+    assert must_f("{% assign r = arr | where: 'ok', true %}{% if r == nil %}NIL{% endif %}", "{\"arr\": [null]}") == "NIL"
+}
+
+test "math filters: abs, at_least, at_most, ceil, floor, round, plus, minus, times, divided_by, modulo" {
+    assert must_f("{{ -17 | abs }}/{{ '-19.86' | abs }}/{{ 0 | abs }}", "{}") == "17/19.86/0"
+    assert must_f("{{ 4 | at_least: 5 }}/{{ 4 | at_least: 3 }}/{{ 21.5 | at_least: 42.25 }}", "{}") == "5/4/42.25"
+    assert must_f("{{ 5 | at_most: 4 }}/{{ 5 | at_most: 6 }}/{{ 4.5 | at_most: 5 }}", "{}") == "4/5/4.5"
+    assert must_f("{{ 1.2 | ceil }}/{{ '4.3' | ceil }}/{{ 4.6 | floor }}/{{ '4.3' | floor }}", "{}") == "2/5/4/4"
+    assert must_f("{{ 4.6 | round }}/{{ '4.3' | round }}/{{ 4.5612 | round: 2 }}/{{ 1.5 | round: 1 }}", "{}") == "5/4/4.56/1.5"
+    assert must_f("{{ 1 | plus: 1 }}/{{ '1' | plus: '1.0' }}/{{ 21.5 | plus: 2.25 }}", "{}") == "2/2.0/23.75"
+    assert must_f("{{ 5 | minus: 1 }}/{{ '4.3' | minus: '2' }}", "{}") == "4/2.3"
+    assert must_f("{{ 3 | times: 4 }}/{{ 8.5 | times: 0.5 }}/{{ 0.0725 | times: 100 | round: 2 }}/{{ '-0.0725' | times: -100 | round: 2 }}", "{}") == "12/4.25/7.25/7.25"
+    assert must_f("{{ 12 | divided_by: 3 }}/{{ 14 | divided_by: 3 }}/{{ 2.0 | divided_by: 4 }}", "{}") == "4/4/0.5"
+    assert must_f("{{ 3 | modulo: 2 }}/{{ 24 | modulo: 7 }}", "{}") == "1/3"
+
+    // Division & modulo by zero errors
+    let d0: Result<str, Error> = try { render_json("{{ 5 | divided_by: 0 }}", "{}")? }
+    assert d0 is .Err(Error { kind: .DivisionByZero, .. })
+    let m0: Result<str, Error> = try { render_json("{{ 5 | modulo: 0 }}", "{}")? }
+    assert m0 is .Err(Error { kind: .DivisionByZero, .. })
+}
+
+test "default filter including allow_false: true" {
+    assert must_f("{{ 'foo' | default: 'bar' }}", "{}") == "foo"
+    assert must_f("{{ nil | default: 'bar' }}", "{}") == "bar"
+    assert must_f("{{ missing | default: 'bar' }}", "{}") == "bar"
+    assert must_f("{{ '' | default: 'bar' }}", "{}") == "bar"
+    assert must_f("{{ 0 | default: 'bar' }}", "{}") == "0"
+    assert must_f("{{ a | default: 'bar' }}", "{\"a\": []}") == "bar"
+    assert must_f("{{ a | default: 'bar' }}", "{\"a\": {}}") == "bar"
+    assert must_f("{{ false | default: 'bar' }}", "{}") == "bar"
+    assert must_f("{{ false | default: 'bar', allow_false: true }}", "{}") == "false"
+    assert must_f("{{ nil | default: 'bar', allow_false: true }}", "{}") == "bar"
+    assert must_f("{{ '' | default: 'bar', allow_false: true }}", "{}") == "bar"
+}
+
+test "pure date filter: RFC3339, cobalt, unix timestamps, strftime specifiers, invalid format" {
+    assert must_f("{{ '2006-05-05 10:00:00' | date: '%B' }}", "{}") == "May"
+    assert must_f("{{ '2006-07-05 10:00:00' | date: '%m/%d/%Y' }}", "{}") == "07/05/2006"
+    assert must_f("{{ '13 Jun 2016 02:30:00 +0300' | date: '%Y-%m-%d %H:%M:%S %z' }}", "{}") == "2016-06-13 02:30:00 +0300"
+    assert must_f("{{ 'Fri Jul 16 01:00:00 2004' | date: '%a %A %b %B %d %e %y %I %p %j %%' }}", "{}")
+        == "Fri Friday Jul July 16 16 04 01 AM 198 %"
+    assert must_f("{{ '2026-01-05T15:04:09Z' | date: '%Y-%m-%d %-d %e %H:%M:%S %I:%M %p %P %w %u %Z %s %F %T %R %r %D' }}", "{}")
+        == "2026-01-05 5  5 15:04:09 03:04 PM pm 1 1 UTC 1767625449 2026-01-05 15:04:09 15:04 03:04:09 PM 01/05/26"
+    // Unix epoch int and numeric string
+    assert must_f("{{ ts | date: '%m/%d/%Y' }}", "{\"ts\": 1152098955}") == "07/05/2006"
+    assert must_f("{{ '1152098955' | date: '%m/%d/%Y' }}", "{}") == "07/05/2006"
+    // Unparseable or empty format passes input through unchanged
+    assert must_f("{{ 'abc' | date: '%D' }}", "{}") == "abc"
+    assert must_f("{{ '' | date: '%D' }}", "{}") == ""
+    assert must_f("{{ '2006-07-05 10:00:00' | date: '' }}", "{}") == "2006-07-05 10:00:00"
+    assert must_f("{{ nil | date: '%Y' }}", "{}") == ""
+    // Invalid strftime specifier fails cleanly
+    let bad_fmt: Result<str, Error> = try { render_json("{{ '13 Jun 2016 02:30:00 +0300' | date: '%Y %h %8' }}", "{}")? }
+    assert bad_fmt is .Err(Error { kind: .InvalidDateFormat, .. })
+}
+
+priv layer CustomShoutFilter: FilterProvider {
+    fn call_filter(call: FilterCall) -> FilterResult fails { Error } {
+        if call.name == "shout" {
+            let s: str = std.text.upper(call.input.to_liquid_str())
+            let suffix: str = if call.args.len() > 0u64 { call.args[0u64].value.to_liquid_str() } else { "!!!" }
+            s.push(suffix)
+            return .Handled(.String(move s))
+        }
+        .NotFound
+    }
+}
+
+test "custom FilterProvider layer integrates cleanly with built-in filters" {
+    let eng: Engine = Engine.new()
+    let tpl: Template = eng.parse("{{ name | strip | shout: '?!' }}")?
+    let globals: Object = Object.from_json("{\"name\": \"  liquid  \"}")?
+    let out: str = provide { CustomShoutFilter } {
+        eng.render_with_filters(tpl, globals)?
+    }
+    assert out == "LIQUID?!"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_zero_alloc_clean_escape(mut out: std.text.Builder, s: str) {
+    push_escape_html(mut out, s)
+}
+
+test "HTML escape fast-path performs 0 heap allocations on clean text" {
+    let b = std.text.Builder.with_capacity(128u64)
+    check_zero_alloc_clean_escape(mut b, "clean text with no html entities 12345")
+    assert b.finish() == "clean text with no html entities 12345"
+}

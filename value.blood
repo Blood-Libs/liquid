@@ -1,0 +1,1023 @@
+/// Dynamic Liquid `Value` & `Object` data model, truthiness, `empty`/`blank` states,
+/// Liquid equality/ordering, rendering, and single-pass RFC 8259 JSON bridge.
+namespace liquid
+
+/// Key-value pair stored inside a Liquid `Object`, preserving insertion order.
+pub struct ObjectEntry {
+    pub key: str
+    pub value: Value
+}
+
+/// Insertion-order-preserving Liquid object map (`Object`), suitable as a read-only
+/// root render context borrowed without cloning across `render` calls.
+pub struct Object {
+    priv entries: Vec<ObjectEntry>
+}
+
+/// Special Liquid query state literals (`empty` and `blank`).
+@derive(Copy, Eq, Show)
+pub enum StateKind {
+    Empty
+    Blank
+}
+
+/// Dynamic Liquid value type.
+pub enum Value {
+    Nil
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    String(str)
+    Array(Vec<Value>)
+    Object(Object)
+    State(StateKind)
+}
+
+impl std.Eq for ObjectEntry {
+    fn eq(a: Self, b: Self) -> bool {
+        a.key == b.key && a.value == b.value
+    }
+}
+
+impl std.Eq for Object {
+    fn eq(a: Self, b: Self) -> bool {
+        object_eq(a, b)
+    }
+}
+
+impl std.Eq for Value {
+    fn eq(a: Self, b: Self) -> bool {
+        liquid_eq(a, b)
+    }
+}
+
+// ============================================================================
+// Object API
+// ============================================================================
+
+/// Create an empty Liquid `Object`.
+pub fn Object.new() -> Object {
+    Object { entries: [] }
+}
+
+/// Create an empty Liquid `Object` with pre-allocated entry capacity.
+pub fn Object.with_capacity(cap: u64) -> Object {
+    Object { entries: Vec.with_capacity<ObjectEntry>(cap) }
+}
+
+/// Number of key-value entries in `o`.
+pub fn Object.len(o: Object) -> u64 {
+    o.entries.len()
+}
+
+/// True iff `o` has no entries.
+pub fn Object.is_empty(o: Object) -> bool {
+    o.entries.len() == 0u64
+}
+
+/// Insert or overwrite `key` with `val` in `o`.
+pub fn Object.insert(mut o: Object, key: str, move val: Value) {
+    let n: u64 = o.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        if o.entries[i].key == key {
+            o.entries[i].value = move val
+            return
+        }
+        i += 1u64
+    }
+    if n == 0u64 {
+        o.entries.reserve(8u64)
+    }
+    o.entries.push(ObjectEntry { key: key.clone(), value: move val })
+}
+
+/// Alias for `Object.insert` matching fluent builder usage.
+pub fn Object.set(mut o: Object, key: str, move val: Value) {
+    o.insert(key, move val)
+}
+
+/// Borrow the value stored under `key` inside `o` (0 copies).
+pub fn Object.get_view(o: Object, key: str) -> Option<view Value> {
+    let n: u64 = o.entries.len()
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        if o.entries[i].key == key {
+            return .Some(o.entries[i].value)
+        }
+    }
+    .None
+}
+
+/// True iff `o` contains `key`.
+pub fn Object.contains(o: Object, key: str) -> bool {
+    o.get_view(key).is_some()
+}
+
+/// Borrow all entries in insertion order (0 copies).
+pub fn Object.entries_view(o: Object) -> [ObjectEntry] {
+    o.entries.view_of()
+}
+
+/// Convert a `Value.Object` into an `Object`, failing if `v` is not an object.
+pub fn Object.from_value(move v: Value) -> Object fails { Error } {
+    match move v {
+        .Object(obj) => obj,
+        _ => fail Error.new(.InvalidInput, "expected JSON object as root context"),
+    }
+}
+
+/// Parse a JSON object string directly into a Liquid `Object`.
+pub fn Object.from_json(json: str) -> Object fails { Error } {
+    let v: Value = Value.from_json(json)?
+    Object.from_value(move v)?
+}
+
+// ============================================================================
+// Value Constructors & Builder
+// ============================================================================
+
+/// Construct `Value.Nil`.
+pub fn Value.nil() -> Value { .Nil }
+
+/// Construct `Value.Bool`.
+pub fn Value.from_bool(b: bool) -> Value { .Bool(b) }
+
+/// Construct `Value.Int`.
+pub fn Value.from_i64(n: i64) -> Value { .Int(n) }
+
+/// Construct `Value.Int` (or `Value.Float` if `n > i64.MAX`).
+pub fn Value.from_u64(n: u64) -> Value {
+    if n <= 9223372036854775807u64 {
+        .Int(n.to_i64())
+    } else {
+        .Float(n.to_f64())
+    }
+}
+
+/// Construct `Value.Float`.
+pub fn Value.from_f64(x: f64) -> Value { .Float(x) }
+
+/// Construct `Value.String`.
+pub fn Value.from_str(s: str) -> Value { .String(s.clone()) }
+
+/// Construct `Value.Array` by moving `items`.
+pub fn Value.from_array(move items: Vec<Value>) -> Value { .Array(move items) }
+
+/// Construct `Value.Object` by moving `obj`.
+pub fn Value.from_object(move obj: Object) -> Value { .Object(move obj) }
+
+/// Construct an empty `Value.Object`.
+pub fn Value.empty_object() -> Value { .Object(Object.new()) }
+
+/// Construct `Value.State(.Empty)`.
+pub fn Value.empty_state() -> Value { .State(.Empty) }
+
+/// Construct `Value.State(.Blank)`.
+pub fn Value.blank_state() -> Value { .State(.Blank) }
+
+/// Fluent builder for constructing a `Value.Object` or `Object`.
+pub struct ObjectBuilder {
+    priv obj: Object
+}
+
+/// Start building a Liquid object.
+pub fn Value.object() -> ObjectBuilder {
+    ObjectBuilder { obj: Object.new() }
+}
+
+/// Set `key` to `val` on builder `b`.
+pub fn ObjectBuilder.set(mut b: ObjectBuilder, key: str, move val: Value) {
+    b.obj.insert(key, move val)
+}
+
+/// Finalize `b` into a `Value.Object`.
+pub fn ObjectBuilder.build(move b: ObjectBuilder) -> Value {
+    let ObjectBuilder { obj } = move b
+    .Object(move obj)
+}
+
+/// Finalize `b` into a standalone `Object`.
+pub fn ObjectBuilder.build_object(move b: ObjectBuilder) -> Object {
+    let ObjectBuilder { obj } = move b
+    obj
+}
+
+// ============================================================================
+// Zero-Copy Accessors & Liquid Semantics
+// ============================================================================
+
+/// True iff `v` is `Value.Nil`.
+pub fn Value.is_nil(v: Value) -> bool { v is .Nil }
+
+/// Return inner `bool` if `v` is `Value.Bool`.
+pub fn Value.as_bool(v: Value) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b),
+        _ => .None,
+    }
+}
+
+/// Return inner `i64` if `v` is `Value.Int`.
+pub fn Value.as_i64(v: Value) -> Option<i64> {
+    match v {
+        .Int(n) => .Some(n),
+        _ => .None,
+    }
+}
+
+/// Return `v` as `f64` when numeric (`Int` or `Float`).
+pub fn Value.as_f64(v: Value) -> Option<f64> {
+    match v {
+        .Int(n) => .Some(n.to_f64()),
+        .Float(x) => .Some(x),
+        _ => .None,
+    }
+}
+
+/// Borrow inner `str` when `v` is `Value.String` (0 copies).
+pub fn Value.as_str_view(v: Value) -> Option<view str> {
+    match v {
+        .String(s) => .Some(s),
+        _ => .None,
+    }
+}
+
+/// Borrow inner `Object` when `v` is `Value.Object` (0 copies).
+pub fn Value.as_object_view(v: Value) -> Option<view Object> {
+    match v {
+        .Object(o) => .Some(o),
+        _ => .None,
+    }
+}
+
+/// Borrow value under `key` when `v` is `Value.Object` (0 copies).
+pub fn Value.get_view(v: Value, key: str) -> Option<view Value> {
+    match v {
+        .Object(Object { entries }) => {
+            let i: u64 = entries.len()
+            while i > 0u64 {
+                i -= 1u64
+                if entries[i].key == key {
+                    return .Some(entries[i].value)
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// Borrow element at `idx` when `v` is `Value.Array` (0 copies).
+pub fn Value.at_view(v: Value, idx: u64) -> Option<view Value> {
+    match v {
+        .Array(xs) => xs.get_view(idx),
+        _ => .None,
+    }
+}
+
+/// Liquid truthiness per Shopify Liquid spec:
+/// ONLY `nil`, `false`, and `State` markers (`empty`/`blank`) are falsy.
+/// `0`, `0.0`, `""`, `[]`, and `{}` are ALL truthy!
+pub fn Value.is_truthy(v: Value) -> bool {
+    match v {
+        .Nil => false,
+        .Bool(b) => b,
+        .State(_) => false,
+        _ => true,
+    }
+}
+
+/// Liquid `empty` predicate (`""`, `[]`, `{}`, `nil`, `empty`, `blank`).
+pub fn Value.is_empty_state(v: Value) -> bool {
+    match v {
+        .Nil => true,
+        .State(_) => true,
+        .String(s) => s.len() == 0u64,
+        .Array(xs) => xs.len() == 0u64,
+        .Object(o) => o.len() == 0u64,
+        _ => false,
+    }
+}
+
+/// Liquid `blank` predicate (`nil`, `false`, whitespace-only `""`/`"  "`, `[]`, `{}`, `empty`, `blank`).
+pub fn Value.is_blank_state(v: Value) -> bool {
+    match v {
+        .Nil => true,
+        .Bool(b) => !b,
+        .State(_) => true,
+        .String(s) => is_str_blank(s),
+        .Array(xs) => xs.len() == 0u64,
+        .Object(o) => o.len() == 0u64,
+        _ => false,
+    }
+}
+
+/// Liquid `default` filter predicate: true when input triggers fallback (unless `allow_false` is true and input is `false`).
+pub fn Value.is_default_trigger(v: Value, allow_false: bool) -> bool {
+    match v {
+        .Nil => true,
+        .Bool(b) => !b && !allow_false,
+        .State(_) => true,
+        .String(s) => s.len() == 0u64,
+        .Array(xs) => xs.len() == 0u64,
+        .Object(o) => o.len() == 0u64,
+        _ => false,
+    }
+}
+
+/// True iff `s` contains only whitespace characters (ASCII or Unicode).
+priv fn is_str_blank(s: str) -> bool {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bs[i]
+        if b < 128u8 {
+            if b != ' ' && b != '\t' && b != '\n' && b != '\r' && b != 11u8 && b != 12u8 {
+                return false
+            }
+            i += 1u64
+        } else {
+            let dec = std.text.decode_char(s, i)
+            if !std.text.is_whitespace(dec.c) {
+                return false
+            }
+            i += dec.len
+        }
+    }
+    true
+}
+
+/// Type name string for error messages.
+pub fn Value.type_name(v: Value) -> str {
+    match v {
+        .Nil => "nil",
+        .Bool(_) => "boolean",
+        .Int(_) => "integer",
+        .Float(_) => "float",
+        .String(_) => "string",
+        .Array(_) => "array",
+        .Object(_) => "object",
+        .State(.Empty) => "empty",
+        .State(.Blank) => "blank",
+    }
+}
+
+/// Size of `v` as Liquid's `.size` property / `size` filter:
+/// - Array: element count
+/// - Object: key count
+/// - String: byte/char count (UTF-8 character count for Unicode strings, fast byte len for ASCII)
+/// - Nil/other: 0
+pub fn Value.liquid_size(v: Value) -> i64 {
+    match v {
+        .Array(xs) => xs.len().to_i64(),
+        .Object(o) => o.len().to_i64(),
+        .String(s) => std.text.char_count(s).to_i64(),
+        _ => 0i64,
+    }
+}
+
+// ============================================================================
+// Liquid Equality, Ordering, Numeric Coercion & Rendering
+// ============================================================================
+
+/// Structural equality for `Object` (same number of keys and matching values).
+priv fn object_eq(a: Object, b: Object) -> bool {
+    let n: u64 = a.entries.len()
+    if n != b.entries.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let ent: view ObjectEntry = a.entries[i]
+        let .Some(bv) = b.get_view(ent.key) else { return false }
+        if !liquid_eq(ent.value, bv) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Liquid equality (`==`), including `Int`/`Float` cross-equality and `empty`/`blank` state matching.
+pub fn liquid_eq(a: Value, b: Value) -> bool {
+    match (a, b) {
+        (.State(.Empty), other) => other.is_empty_state(),
+        (other, .State(.Empty)) => other.is_empty_state(),
+        (.State(.Blank), other) => other.is_blank_state(),
+        (other, .State(.Blank)) => other.is_blank_state(),
+        (.Nil, .Nil) => true,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Int(x), .Int(y)) => x == y,
+        (.Float(x), .Float(y)) => x == y,
+        (.Int(x), .Float(y)) => x.to_f64() == y,
+        (.Float(x), .Int(y)) => x == y.to_f64(),
+        (.String(x), .String(y)) => x == y,
+        (.Array(xs), .Array(ys)) => {
+            if xs.len() != ys.len() { return false }
+            let i: u64 = 0u64
+            while i < xs.len() {
+                if !liquid_eq(xs[i], ys[i]) { return false }
+                i += 1u64
+            }
+            true
+        }
+        (.Object(xo), .Object(yo)) => object_eq(xo, yo),
+        _ => false,
+    }
+}
+
+/// Liquid partial ordering (`<`, `<=`, `>`, `>=`, and `sort`).
+/// Returns `.None` when values are incomparable (e.g. involving `Nil`, `NaN`, or mismatched types).
+pub fn liquid_cmp(a: Value, b: Value) -> Option<Ordering> {
+    match (a, b) {
+        (.Int(x), .Int(y)) => {
+            if x < y { .Some(.Less) } else if x > y { .Some(.Greater) } else { .Some(.Equal) }
+        }
+        (.Float(x), .Float(y)) => cmp_f64(x, y),
+        (.Int(x), .Float(y)) => cmp_f64(x.to_f64(), y),
+        (.Float(x), .Int(y)) => cmp_f64(x, y.to_f64()),
+        (.String(x), .String(y)) => {
+            if x < y { .Some(.Less) } else if x > y { .Some(.Greater) } else { .Some(.Equal) }
+        }
+        (.Bool(x), .Bool(y)) => {
+            if x == y { .Some(.Equal) } else if !x && y { .Some(.Less) } else { .Some(.Greater) }
+        }
+        _ => .None,
+    }
+}
+
+priv fn cmp_f64(x: f64, y: f64) -> Option<Ordering> {
+    if std.f64.is_nan(x) || std.f64.is_nan(y) {
+        return .None
+    }
+    if x < y { .Some(.Less) } else if x > y { .Some(.Greater) } else { .Some(.Equal) }
+}
+
+/// Coerce a scalar `Value` to `i64` if it is `Int`, or an integer string (e.g. `"42"`, `"-7"`).
+pub fn value_to_int_strict(v: Value) -> Option<i64> {
+    match v {
+        .Int(n) => .Some(n),
+        .String(s) => parse_i64_trimmed(s),
+        _ => .None,
+    }
+}
+
+/// Coerce a scalar `Value` to `i64` (accepts `Int`, `Float` truncated, or numeric string).
+pub fn value_to_int_loose(v: Value) -> Option<i64> {
+    match v {
+        .Int(n) => .Some(n),
+        .Float(x) => if std.f64.is_finite(x) { .Some(x.to_i64()) } else { .None },
+        .String(s) => {
+            if parse_i64_trimmed(s) is .Some(n) {
+                .Some(n)
+            } else if parse_f64_trimmed(s) is .Some(x) {
+                if std.f64.is_finite(x) { .Some(x.to_i64()) } else { .None }
+            } else {
+                .None
+            }
+        }
+        _ => .None,
+    }
+}
+
+/// Coerce a scalar `Value` to `f64` (accepts `Int`, `Float`, or numeric string).
+pub fn value_to_f64_strict(v: Value) -> Option<f64> {
+    match v {
+        .Int(n) => .Some(n.to_f64()),
+        .Float(x) => .Some(x),
+        .String(s) => parse_f64_trimmed(s),
+        _ => .None,
+    }
+}
+
+/// Parse an optional-sign integer after trimming whitespace.
+pub fn parse_i64_trimmed(s: str) -> Option<i64> {
+    let t: str = s.trim()
+    if t.is_empty() { return .None }
+    let r = try { std.num.parse_i64(t)? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(r)
+}
+
+/// Parse a float after trimming whitespace.
+pub fn parse_f64_trimmed(s: str) -> Option<f64> {
+    let t: str = s.trim()
+    if t.is_empty() { return .None }
+    let r = try { std.num.parse_f64(t)? } catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(r)
+}
+
+/// Append the Liquid rendered representation of `v` directly into `out` (zero intermediate string allocs for scalars).
+pub fn push_value_rendered(mut out: std.text.Builder, v: Value) {
+    match v {
+        .Nil => {}
+        .State(_) => {}
+        .Bool(b) => out.push_bool(b),
+        .Int(n) => out.push_i64(n),
+        .Float(x) => {
+            let tmp: str = ""
+            std.text.push_f64_shortest(mut tmp, x)
+            out.push_str(tmp)
+        }
+        .String(s) => out.push_str(s),
+        .Array(xs) => {
+            let i: u64 = 0u64
+            while i < xs.len() {
+                push_value_rendered(mut out, xs[i])
+                i += 1u64
+            }
+        }
+        .Object(o) => {
+            let es: [ObjectEntry] = o.entries.view_of()
+            let i: u64 = 0u64
+            while i < es.len() {
+                out.push_str(es[i].key)
+                push_value_rendered(mut out, es[i].value)
+                i += 1u64
+            }
+        }
+    }
+}
+
+/// Render `v` to a Liquid string (`""` for `Nil`/`State`).
+pub fn Value.to_liquid_str(v: Value) -> str {
+    match v {
+        .Nil => "",
+        .State(_) => "",
+        .String(s) => s.clone(),
+        .Bool(b) => if b { "true" } else { "false" },
+        _ => {
+            let b = std.text.Builder.with_capacity(32u64)
+            push_value_rendered(mut b, v)
+            b.finish()
+        }
+    }
+}
+
+// ============================================================================
+// Single-Pass RFC 8259 JSON Parser & Serializer Bridge
+// ============================================================================
+
+/// Parse an RFC 8259 JSON string directly into a Liquid `Value`.
+pub fn Value.from_json(json: str) -> Value fails { Error } {
+    let bs: [u8] = json
+    Value.parse_json_bytes(bs)?
+}
+
+/// Alias for `Value.from_json`.
+pub fn Value.parse_json(json: str) -> Value fails { Error } {
+    Value.from_json(json)?
+}
+
+/// Parse RFC 8259 JSON bytes directly into a Liquid `Value`.
+pub fn Value.parse_json_bytes(bs: [u8]) -> Value fails { Error } {
+    let pos: u64 = skip_json_ws(bs, 0u64)
+    if pos >= bs.len() {
+        fail Error.new(.InvalidJson, "empty JSON input")
+    }
+    let val: Value = parse_json_value(bs, mut pos, 0u64)?
+    pos = skip_json_ws(bs, pos)
+    if pos < bs.len() {
+        fail Error.new(.InvalidJson, "trailing characters after JSON value")
+    }
+    val
+}
+
+/// Convert a `std.json.Value` into a Liquid `Value`.
+pub fn Value.from_std_json(v: std.json.Value) -> Value {
+    match v {
+        .Null => .Nil,
+        .Bool { value } => .Bool(value),
+        .Number { value } => {
+            let bs: [u8] = value.text
+            let pos: u64 = 0u64
+            let parsed: Result<Value, Error> = try { parse_json_number(bs, mut pos)? }
+            match parsed {
+                .Ok(num) => num,
+                .Err(_) => .Nil,
+            }
+        }
+        .Str { value } => .String(value.clone()),
+        .List { items } => {
+            let n: u64 = items.len()
+            let out: Vec<Value> = Vec.with_capacity<Value>(n)
+            let i: u64 = 0u64
+            while i < n {
+                out.push(Value.from_std_json(items.get(i)))
+                i += 1u64
+            }
+            .Array(move out)
+        }
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let obj: Object = Object.with_capacity(n)
+            let i: u64 = 0u64
+            while i < n {
+                obj.insert(keys.get(i), Value.from_std_json(values.get(i)))
+                i += 1u64
+            }
+            .Object(move obj)
+        }
+    }
+}
+
+/// Serialize a Liquid `Value` to compact JSON text.
+pub fn Value.to_json_str(v: Value) -> str {
+    let b = std.text.Builder.with_capacity(64u64)
+    push_value_json(mut b, v)
+    b.finish()
+}
+
+priv fn push_value_json(mut out: std.text.Builder, v: Value) {
+    match v {
+        .Nil => out.push_str("null"),
+        .State(_) => out.push_str("null"),
+        .Bool(b) => out.push_bool(b),
+        .Int(n) => out.push_i64(n),
+        .Float(x) => {
+            if std.f64.is_finite(x) {
+                let tmp: str = ""
+                std.text.push_f64_shortest(mut tmp, x)
+                out.push_str(tmp)
+            } else {
+                out.push_str("null")
+            }
+        }
+        .String(s) => push_json_quoted(mut out, s),
+        .Array(xs) => {
+            out.push_byte('[')
+            let i: u64 = 0u64
+            while i < xs.len() {
+                if i > 0u64 { out.push_byte(',') }
+                push_value_json(mut out, xs[i])
+                i += 1u64
+            }
+            out.push_byte(']')
+        }
+        .Object(o) => {
+            out.push_byte('{')
+            let es: [ObjectEntry] = o.entries.view_of()
+            let i: u64 = 0u64
+            while i < es.len() {
+                if i > 0u64 { out.push_byte(',') }
+                push_json_quoted(mut out, es[i].key)
+                out.push_byte(':')
+                push_value_json(mut out, es[i].value)
+                i += 1u64
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+priv fn push_json_quoted(mut out: std.text.Builder, s: str) {
+    out.push_byte('"')
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bs[i]
+        if b == '"' || b == '\\' || b < 32u8 {
+            if start < i {
+                out.push_str(s[start..i])
+            }
+            if b == '"' { out.push_str("\\\"") }
+            else if b == '\\' { out.push_str("\\\\") }
+            else if b == '\n' { out.push_str("\\n") }
+            else if b == '\r' { out.push_str("\\r") }
+            else if b == '\t' { out.push_str("\\t") }
+            else if b == 8u8 { out.push_str("\\b") }
+            else if b == 12u8 { out.push_str("\\f") }
+            else {
+                out.push_str("\\u00")
+                out.push_byte(hex_lower_digit(b >> 4u8))
+                out.push_byte(hex_lower_digit(b & 15u8))
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < n {
+        out.push_str(s[start..n])
+    }
+    out.push_byte('"')
+}
+
+priv fn hex_lower_digit(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+priv const JSON_MAX_DEPTH: u64 = 128u64
+
+@inline
+priv fn skip_json_ws(bs: [u8], pos: u64) -> u64 {
+    let n: u64 = bs.len()
+    let i: u64 = pos
+    while i < n {
+        let b: u8 = bs[i]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            i += 1u64
+        } else {
+            return i
+        }
+    }
+    i
+}
+
+priv fn parse_json_value(bs: [u8], mut pos: u64, depth: u64) -> Value fails { Error } {
+    if depth > JSON_MAX_DEPTH {
+        fail Error.new(.InvalidJson, "JSON nesting depth exceeded")
+    }
+    pos = skip_json_ws(bs, pos)
+    if pos >= bs.len() {
+        fail Error.new(.InvalidJson, "unexpected end of JSON input")
+    }
+    let b: u8 = bs[pos]
+    if b == 'n' {
+        if match_lit_bytes(bs, pos, "null") {
+            pos += 4u64
+            return .Nil
+        }
+        fail Error.new(.InvalidJson, "expected null")
+    }
+    if b == 't' {
+        if match_lit_bytes(bs, pos, "true") {
+            pos += 4u64
+            return .Bool(true)
+        }
+        fail Error.new(.InvalidJson, "expected true")
+    }
+    if b == 'f' {
+        if match_lit_bytes(bs, pos, "false") {
+            pos += 5u64
+            return .Bool(false)
+        }
+        fail Error.new(.InvalidJson, "expected false")
+    }
+    if b == '"' {
+        let s: str = parse_json_string(bs, mut pos)?
+        return .String(move s)
+    }
+    if b == '[' {
+        pos += 1u64
+        pos = skip_json_ws(bs, pos)
+        let items: Vec<Value> = []
+        if pos < bs.len() && bs[pos] == ']' {
+            pos += 1u64
+            return .Array(move items)
+        }
+        while true {
+            let elem: Value = parse_json_value(bs, mut pos, depth + 1u64)?
+            items.push(move elem)
+            pos = skip_json_ws(bs, pos)
+            if pos >= bs.len() {
+                fail Error.new(.InvalidJson, "unterminated JSON array")
+            }
+            if bs[pos] == ',' {
+                pos += 1u64
+            } else if bs[pos] == ']' {
+                pos += 1u64
+                break
+            } else {
+                fail Error.new(.InvalidJson, "expected ',' or ']' in JSON array")
+            }
+        }
+        return .Array(move items)
+    }
+    if b == '{' {
+        pos += 1u64
+        pos = skip_json_ws(bs, pos)
+        let obj: Object = Object.new()
+        if pos < bs.len() && bs[pos] == '}' {
+            pos += 1u64
+            return .Object(move obj)
+        }
+        while true {
+            pos = skip_json_ws(bs, pos)
+            if pos >= bs.len() || bs[pos] != '"' {
+                fail Error.new(.InvalidJson, "expected string key in JSON object")
+            }
+            let key: str = parse_json_string(bs, mut pos)?
+            pos = skip_json_ws(bs, pos)
+            if pos >= bs.len() || bs[pos] != ':' {
+                fail Error.new(.InvalidJson, "expected ':' after JSON object key")
+            }
+            pos += 1u64
+            let val: Value = parse_json_value(bs, mut pos, depth + 1u64)?
+            obj.insert(key, move val)
+            pos = skip_json_ws(bs, pos)
+            if pos >= bs.len() {
+                fail Error.new(.InvalidJson, "unterminated JSON object")
+            }
+            if bs[pos] == ',' {
+                pos += 1u64
+            } else if bs[pos] == '}' {
+                pos += 1u64
+                break
+            } else {
+                fail Error.new(.InvalidJson, "expected ',' or '}' in JSON object")
+            }
+        }
+        return .Object(move obj)
+    }
+    if b == '-' || (b >= '0' && b <= '9') {
+        return parse_json_number(bs, mut pos)?
+    }
+    fail Error.new(.InvalidJson, "unexpected character in JSON")
+}
+
+priv fn match_lit_bytes(bs: [u8], pos: u64, lit: str) -> bool {
+    let lbs: [u8] = lit
+    let m: u64 = lbs.len()
+    if pos + m > bs.len() { return false }
+    let i: u64 = 0u64
+    while i < m {
+        if bs[pos + i] != lbs[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn parse_json_number(bs: [u8], mut pos: u64) -> Value fails { Error } {
+    let start: u64 = pos
+    let n: u64 = bs.len()
+    let is_float: bool = false
+    if pos < n && bs[pos] == '-' {
+        pos += 1u64
+    }
+    if pos >= n || bs[pos] < '0' || bs[pos] > '9' {
+        fail Error.new(.InvalidJson, "invalid JSON number")
+    }
+    if bs[pos] == '0' {
+        pos += 1u64
+    } else {
+        while pos < n && bs[pos] >= '0' && bs[pos] <= '9' {
+            pos += 1u64
+        }
+    }
+    if pos < n && bs[pos] == '.' {
+        is_float = true
+        pos += 1u64
+        if pos >= n || bs[pos] < '0' || bs[pos] > '9' {
+            fail Error.new(.InvalidJson, "invalid JSON fraction")
+        }
+        while pos < n && bs[pos] >= '0' && bs[pos] <= '9' {
+            pos += 1u64
+        }
+    }
+    if pos < n && (bs[pos] == 'e' || bs[pos] == 'E') {
+        is_float = true
+        pos += 1u64
+        if pos < n && (bs[pos] == '+' || bs[pos] == '-') {
+            pos += 1u64
+        }
+        if pos >= n || bs[pos] < '0' || bs[pos] > '9' {
+            fail Error.new(.InvalidJson, "invalid JSON exponent")
+        }
+        while pos < n && bs[pos] >= '0' && bs[pos] <= '9' {
+            pos += 1u64
+        }
+    }
+    let slice: [u8] = bs[start..pos]
+    let txt: str = try { std.text.from_utf8_slice(slice)? } catch {
+        std.Malformed { .. } => fail Error.new(.InvalidJson, "invalid UTF-8 in number"),
+    }
+    if !is_float {
+        let iv: Option<i64> = try {
+            .Some(std.num.parse_i64(txt)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        if iv is .Some(num) {
+            return .Int(num)
+        }
+    }
+    let fv: f64 = try { std.num.parse_f64(txt)? } catch {
+        std.Malformed { .. } => fail Error.new(.InvalidJson, "invalid float in JSON"),
+    }
+    .Float(fv)
+}
+
+priv fn parse_json_string(bs: [u8], mut pos: u64) -> str fails { Error } {
+    pos += 1u64
+    let n: u64 = bs.len()
+    let start: u64 = pos
+    // Fast path: scan for closing quote without escapes
+    while pos < n {
+        let b: u8 = bs[pos]
+        if b == '"' {
+            let s: str = try { std.text.from_utf8_slice(bs[start..pos])? } catch {
+                std.Malformed { .. } => fail Error.new(.InvalidJson, "invalid UTF-8 in JSON string"),
+            }
+            pos += 1u64
+            return s
+        }
+        if b == '\\' {
+            break
+        }
+        if b < 32u8 {
+            fail Error.new(.InvalidJson, "unescaped control character in JSON string")
+        }
+        pos += 1u64
+    }
+    if pos >= n {
+        fail Error.new(.InvalidJson, "unterminated JSON string")
+    }
+    // Slow path with escape decoding
+    let out = std.text.Builder.with_capacity(pos - start + 16u64)
+    if start < pos {
+        try { out.push_utf8(bs[start..pos])? } catch {
+            std.Malformed { .. } => fail Error.new(.InvalidJson, "invalid UTF-8 in JSON string"),
+        }
+    }
+    while pos < n {
+        let b: u8 = bs[pos]
+        if b == '"' {
+            pos += 1u64
+            return out.finish()
+        }
+        if b < 32u8 {
+            fail Error.new(.InvalidJson, "unescaped control character in JSON string")
+        }
+        if b == '\\' {
+            pos += 1u64
+            if pos >= n {
+                fail Error.new(.InvalidJson, "unterminated escape in JSON string")
+            }
+            let esc: u8 = bs[pos]
+            pos += 1u64
+            if esc == '"' { out.push_byte('"') }
+            else if esc == '\\' { out.push_byte('\\') }
+            else if esc == '/' { out.push_byte('/') }
+            else if esc == 'b' { out.push_byte(8u8) }
+            else if esc == 'f' { out.push_byte(12u8) }
+            else if esc == 'n' { out.push_byte('\n') }
+            else if esc == 'r' { out.push_byte('\r') }
+            else if esc == 't' { out.push_byte('\t') }
+            else if esc == 'u' {
+                let code: u32 = parse_hex4(bs, mut pos)?
+                if code >= 0xD800u32 && code <= 0xDBFFu32 {
+                    if pos + 2u64 > n || bs[pos] != '\\' || bs[pos + 1u64] != 'u' {
+                        fail Error.new(.InvalidJson, "unpaired UTF-16 high surrogate")
+                    }
+                    pos += 2u64
+                    let low: u32 = parse_hex4(bs, mut pos)?
+                    if low < 0xDC00u32 || low > 0xDFFFu32 {
+                        fail Error.new(.InvalidJson, "invalid UTF-16 low surrogate")
+                    }
+                    let cp: u32 = 0x10000u32 + (((code - 0xD800u32) << 10u32) | (low - 0xDC00u32))
+                    let _ = out.push_scalar(cp)
+                } else if code >= 0xDC00u32 && code <= 0xDFFFu32 {
+                    fail Error.new(.InvalidJson, "unexpected UTF-16 low surrogate")
+                } else {
+                    let _ = out.push_scalar(code)
+                }
+            } else {
+                fail Error.new(.InvalidJson, "invalid escape sequence in JSON string")
+            }
+        } else {
+            let seg_start: u64 = pos
+            pos += 1u64
+            while pos < n && bs[pos] != '"' && bs[pos] != '\\' && bs[pos] >= 32u8 {
+                pos += 1u64
+            }
+            try { out.push_utf8(bs[seg_start..pos])? } catch {
+                std.Malformed { .. } => fail Error.new(.InvalidJson, "invalid UTF-8 in JSON string"),
+            }
+        }
+    }
+    fail Error.new(.InvalidJson, "unterminated JSON string")
+}
+
+priv fn parse_hex4(bs: [u8], mut pos: u64) -> u32 fails { Error } {
+    if pos + 4u64 > bs.len() {
+        fail Error.new(.InvalidJson, "truncated \\uXXXX escape")
+    }
+    let val: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let b: u8 = bs[pos + i]
+        let d: u32 = if b >= '0' && b <= '9' {
+            (b - '0').to_u32()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10u8).to_u32()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10u8).to_u32()
+        } else {
+            fail Error.new(.InvalidJson, "invalid hex digit in \\uXXXX escape")
+        }
+        val = (val << 4u32) | d
+        i += 1u64
+    }
+    pos += 4u64
+    val
+}

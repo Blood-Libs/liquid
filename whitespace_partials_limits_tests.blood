@@ -1,0 +1,295 @@
+/// Conformance tests for whitespace control (`{{-`/`-}}`/`{%-`/`-%}`), in-memory `PartialStore`
+/// (`include` and `render`), safety limits, strictness flags, parse errors, JSON bridge, and
+/// `std.Tape` property tests.
+namespace liquid
+
+// ============================================================================
+// Whitespace Trimming (`trim_mode_test.rs`)
+// ============================================================================
+
+test "whitespace trimming: output and tag hyphens, blank lines, adjacent tags, raw preservation" {
+    let e: Object = Object.new()
+    assert render("<p>{{- 'John' -}}</p>", e)? == "<p>John</p>"
+    assert render("<p>{%- if true -%}yes{%- endif -%}</p>", e)? == "<p>yes</p>"
+    assert render("<p>{%- if false -%}no{%- endif -%}</p>", e)? == "<p></p>"
+
+    // Single-line outer / inner / pre / post tag trims
+    assert render("<p> {%- if true %} yes {% endif -%} </p>", e)? == "<p> yes </p>"
+    assert render("<p> {%- if false %} no {% endif -%} </p>", e)? == "<p></p>"
+    assert render("<p> {% if true -%} yes {%- endif %} </p>", e)? == "<p> yes </p>"
+    assert render("<p> {% if false -%} no {%- endif %} </p>", e)? == "<p>  </p>"
+    assert render("<p> {% if true -%} yes {% endif -%} </p>", e)? == "<p> yes </p>"
+    assert render("<p> {% if false -%} no {% endif -%} </p>", e)? == "<p> </p>"
+    assert render("<p> {%- if true %} yes {%- endif %} </p>", e)? == "<p> yes </p>"
+    assert render("<p> {%- if false %} no {%- endif %} </p>", e)? == "<p> </p>"
+
+    // Multiple blank lines trimmed completely
+    assert render("<div>\n  <p>\n\n\n    {{- 'John' -}}\n\n\n  </p>\n</div>", e)? == "<div>\n  <p>John</p>\n</div>"
+    assert render("<div>\n  <p>\n\n\n    {%- if true -%}\n    yes\n    {%- endif -%}\n\n\n  </p>\n</div>", e)? == "<div>\n  <p>yes</p>\n</div>"
+
+    // Pre-trim only & post-trim only
+    assert render("<a>\n  {{- 'John' }}\n</a>", e)? == "<a>John\n</a>"
+    assert render("<a>\n  {{ 'John' -}}\n</a>", e)? == "<a>\n  John</a>"
+
+    // Right trim followed immediately by another tag must not swallow space after the second tag
+    assert render("{{ \"a\" -}}{{ \"b\" }} c", e)? == "ab c"
+
+    // Raw block does NOT process interior trim hyphens
+    assert render("<div>{% raw %}  {%- if true -%}  {% endraw %}</div>", e)? == "<div>  {%- if true -%}  </div>"
+}
+
+// ============================================================================
+// In-Memory Partials (`PartialStore`, `include`, `render`)
+// ============================================================================
+
+test "render tag: isolated scope, named args, trailing comma, with/for, implicit alias, extension fallback, break isolation" {
+    let eng: Engine = Engine.new()
+    eng.add_partial("snippet", "{{ one }} {{ two }}")?
+    eng.add_partial("outer_check", "{% if outer_var %}LEAK{% else %}SAFE{% endif %}{% assign inner_var = 99 %}")?
+    eng.add_partial("product", "Product: {{ product.title }} {% if forloop.first %}first{% endif %}{% if forloop.last %}last{% endif %}#{{ forloop.index }} ")?
+    eng.add_partial("missing_ext.liquid", "HI {{ name }}")?
+    eng.add_partial("brk", "{% break %}")?
+    eng.add_partial("incr", "{% increment %}")?
+    eng.add_partial("one", "one {% render 'two' %}")?
+    eng.add_partial("two", "two")?
+    eng.add_partial("bad_inc", "{% include 'two' %}")?
+
+    let e: Object = Object.new()
+    assert eng.render_str("{% render 'snippet', one: 1, two: 2 %}", e)? == "1 2"
+    assert eng.render_str("{% render 'snippet', one: 'a', two: 'b', %}", e)? == "a b"
+    assert eng.render_str("{% render 'missing_ext', name: 'Blood' %}", e)? == "HI Blood"
+    assert eng.render_str("{% render 'one' %}", e)? == "one two"
+
+    // Scope isolation: outer assign invisible inside render, inner assign invisible outside render
+    assert eng.render_str("{% assign outer_var = 'secret' %}{% render 'outer_check' %}{% if inner_var %}LEAK{% endif %}", e)? == "SAFE"
+
+    // `render ... with` (implicit alias and explicit `as`)
+    let prods: Object = Object.from_json("{\"products\": [{\"title\": \"Alpha\"}, {\"title\": \"Beta\"}]}")?
+    assert eng.render_str("{% render 'product' with products[0] %}", prods)? == "Product: Alpha # "
+    assert eng.render_str("{% render 'product' for products as product %}", prods)? == "Product: Alpha first#1 Product: Beta last#2 "
+
+    // `break` inside `render` does NOT break outer `for` loop
+    assert eng.render_str("{% for i in (1..3) %}{{ i }}{% render 'brk' %}{{ i }}{% endfor %}", e)? == "112233"
+
+    // `increment` counter is isolated inside `render`
+    assert eng.render_str("{% increment %}{% increment %}{% render 'incr' %}", e)? == "010"
+
+    // `include` inside `render` fails cleanly with IncludeInRender
+    let bad: Result<str, Error> = try { eng.render_str("{% render 'bad_inc' %}", e)? }
+    assert bad is .Err(Error { kind: .IncludeInRender, .. })
+}
+
+test "include tag: shared scope, dynamic partial name, passed variables & include object" {
+    let store: PartialStore = PartialStore.new()
+    store.add("card", "[{{ title }}|{{ include.title }}|{{ shared }}]{% assign from_inc = 'ok' %}")?
+    store.add("item_view", "<{{ item }}>")?
+    assert store.contains("card")
+    assert store.len() == 2u64
+
+    let tpl: Template = parse("{% assign shared = 'S' %}{% include p_name title: 'Hello', %}-{{ from_inc }}")?
+    let globals: Object = Object.from_json("{\"p_name\": \"card\"}")?
+    assert tpl.render_with_partials(globals, store)? == "[Hello|Hello|S]-ok"
+
+    let tpl_for: Template = parse("{% include 'item_view' for nums as item %}")?
+    let g_nums: Object = Object.from_json("{\"nums\": [1, 2, 3]}")?
+    assert tpl_for.render_with_partials(g_nums, store)? == "<1><2><3>"
+}
+
+// ============================================================================
+// Safety Limits, Strict Modes & Parse Error Conformance
+// ============================================================================
+
+test "recursion limit, step limit, range limit, and strictness flags" {
+    let eng: Engine = Engine.new()
+    eng.add_partial("loop_r", "{% render 'loop_r' %}")?
+    eng.add_partial("loop_i", "{% include 'loop_i' %}")?
+    eng.set_limits(Limits { max_recursion_depth: 8u64, max_steps: 500u64, max_range_len: 100u64 })
+    let e: Object = Object.new()
+
+    let r1: Result<str, Error> = try { eng.render_str("{% render 'loop_r' %}", e)? }
+    assert r1 is .Err(Error { kind: .RecursionLimit, .. })
+
+    let r2: Result<str, Error> = try { eng.render_str("{% include 'loop_i' %}", e)? }
+    assert r2 is .Err(Error { kind: .RecursionLimit, .. })
+
+    let r3: Result<str, Error> = try { eng.render_str("{% for i in (1..50) %}{% for j in (1..50) %}x{% endfor %}{% endfor %}", e)? }
+    assert r3 is .Err(Error { kind: .StepLimit, .. })
+
+    let r4: Result<str, Error> = try { eng.render_str("{% for i in (1..1000) %}{{ i }}{% endfor %}", e)? }
+    assert r4 is .Err(Error { kind: .RangeLimit, .. })
+
+    // Strict variables mode
+    let strict_eng: Engine = Engine.new()
+    strict_eng.set_strict_variables(true)
+    assert strict_eng.strict_variables()
+    let sv: Result<str, Error> = try { strict_eng.render_str("{{ missing_var }}", e)? }
+    assert sv is .Err(Error { kind: .UnknownVariable, .. })
+    // Existence check in `{% if missing %}` remains false even in strict mode
+    assert strict_eng.render_str("{% if missing %}NO{% else %}OK{% endif %}", e)? == "OK"
+
+    // Strict vs lax filters mode
+    let sf_err: Result<str, Error> = try { strict_eng.render_str("{{ 'hi' | no_such_filter }}", e)? }
+    assert sf_err is .Err(Error { kind: .UnknownFilter, .. })
+    strict_eng.set_strict_filters(false)
+    assert !strict_eng.strict_filters()
+    assert strict_eng.render_str("{{ 'hi' | no_such_filter }}", e)? == "hi"
+}
+
+test "parse errors match upstream Liquid conformance tests" {
+    let bad_templates: Vec<str> = [
+        "text {{method} oh nos!",
+        "TEST {{ ",
+        "TEST {% ",
+        "{{|test}}",
+        "{{test |a|b|}}",
+        "{% if true && false %} YES {% endif %}",
+        "{% if false || true %} YES {% endif %}",
+        "{% end %}",
+        "{% assign foo not values %}",
+        "{% assign foo = ('X' | downcase) %}",
+        " {% for a in b %} ... ",
+        " {% if 1 =! 2 %}ok{% endif %} ",
+        "{% else %}",
+        "{% foo %}",
+        "{% for a/b in x %}{% endfor %}",
+        "{% raw %} foo",
+        "{% raw } foo {% endraw %}",
+        "{% if %}",
+        "{% if 1 or throw or or 1 %}yes{% endif %}",
+        "{% capture %}{{ var }}{% endcapture %}",
+        "{% case false %}{% when %}true{% endcase %}",
+        "{% if true %}{% endunless %}",
+        "{% render var_name %}",
+    ]
+    assert bad_templates.len() == 23u64
+    let i: u64 = 0u64
+    while i < bad_templates.len() {
+        let res: Result<Template, Error> = try { parse(bad_templates[i])? }
+        assert res is .Err(_)
+        i += 1u64
+    }
+}
+
+test "JSON bridge: Value.from_json, Value.from_std_json, Value.to_json_str, Engine.render_named" {
+    let raw_json: str = "{\"name\":\"Ada\",\"scores\":[10,20.5],\"ok\":true,\"none\":null,\"emoji\":\"\\uD83D\\uDE80\"}"
+    let v: Value = Value.from_json(raw_json)?
+    assert v.get_view("name") is .Some(_)
+    let roundtrip: Value = Value.from_json(v.to_json_str())?
+    assert roundtrip == v
+
+    let sj: std.json.Value = std.json.decode<std.json.Value>("{\"a\":42,\"b\":[true,\"x\"]}")?
+    let lv: Value = Value.from_std_json(sj)
+    assert lv.to_json_str() == "{\"a\":42,\"b\":[true,\"x\"]}"
+
+    let eng: Engine = Engine.new()
+    eng.register_template("greeting", "Hello {{ name }}! Score={{ scores[1] }} {{ emoji }}")?
+    let g: Object = Object.from_json(raw_json)?
+    assert eng.render_named("greeting", g)? == "Hello Ada! Score=20.5 🚀"
+    let tpl: Template = eng.parse("{{ name }}")?
+    assert eng.render_json(tpl, raw_json)? == "Ada"
+    assert tpl.node_count() == 1u64
+    assert tpl.name() is .None
+}
+
+test "Value builders, accessors, and Error formatting" {
+    let b: ObjectBuilder = Value.object()
+    b.set("k1", Value.from_i64(7i64))
+    b.set("k2", Value.from_u64(99u64))
+    b.set("k3", Value.from_f64(2.5))
+    b.set("k4", Value.from_bool(true))
+    b.set("k5", Value.from_str("abc"))
+    b.set("k6", Value.nil())
+    let v: Value = b.build()
+    assert v.get_view("k1") is .Some(_)
+    assert Value.nil().is_nil()
+    assert Value.from_bool(true).as_bool() == .Some(true)
+    assert Value.from_i64(7i64).as_i64() == .Some(7i64)
+    assert Value.from_f64(2.5).as_f64() == .Some(2.5)
+    assert Value.from_str("hi").as_str_view() is .Some(_)
+    assert Value.empty_state().is_empty_state()
+    assert Value.blank_state().is_blank_state()
+    let err: Error = Error.at(.SyntaxError, "bad token", .Some("t.liquid"), 3u32, 9u32)
+    let msg: str = std.text.show(err)
+    assert msg.contains("syntax error")
+    assert msg.contains("t.liquid")
+    assert msg.contains("line 3, column 9")
+}
+
+// ============================================================================
+// Property Tests (`std.Tape`)
+// ============================================================================
+
+priv fn draw_ascii_str(mut t: std.Tape, max_len: u64, alphabet: str) -> str {
+    let n: u64 = t.pick(max_len + 1u64)
+    let ab: [u8] = alphabet
+    let alen: u64 = ab.len()
+    let b = std.text.Builder.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let ch: u8 = ab[t.pick(alen)]
+        if ch < 128u8 {
+            b.push_byte(ch)
+        }
+        i += 1u64
+    }
+    b.finish()
+}
+
+test "property: plain text without delimiters renders identically" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let txt: str = draw_ascii_str(mut t, 40u64, "abcdefXYZ0123456789 \n\t.,;:-_!/()[]")
+    let e: Object = Object.new()
+    assert render(txt, e)? == txt
+}
+
+test "property: escape removes unsafe HTML chars and escape_once is idempotent after escape" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw: str = draw_ascii_str(mut t, 32u64, "ab<>\"'&;ltgtamp39quot01 ")
+    let esc: str = escape_html(raw)
+    assert !esc.contains("<")
+    assert !esc.contains(">")
+    assert !esc.contains("\"")
+    assert !esc.contains("'")
+    assert escape_html_once(esc) == esc
+}
+
+test "property: url_encode followed by url_decode round-trips arbitrary ASCII strings" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw: str = draw_ascii_str(mut t, 32u64, "azAZ09 -._~+/=?&%@#!:()")
+    let g: Object = Object.new()
+    g.insert("s", .String(raw.clone()))
+    let rt: str = render("{{ s | url_encode | url_decode }}", g)?
+    assert rt == raw
+}
+
+test "property: math plus/minus and range length invariants" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let a: i64 = t.pick(200u64).to_i64() - 100i64
+    let b: i64 = t.pick(200u64).to_i64() - 100i64
+    let g: Object = Object.new()
+    g.insert("a", .Int(a))
+    g.insert("b", .Int(b))
+    let expected: str = ""
+    std.text.push_i64(mut expected, a)
+    assert render("{{ a | plus: b | minus: b }}", g)? == expected
+
+    let lo: i64 = t.pick(20u64).to_i64()
+    let hi: i64 = lo + t.pick(15u64).to_i64()
+    let g2: Object = Object.new()
+    g2.insert("lo", .Int(lo))
+    g2.insert("hi", .Int(hi))
+    let count_str: str = ""
+    std.text.push_i64(mut count_str, hi - lo + 1i64)
+    assert render("{% assign c = 0 %}{% for i in (lo..hi) %}{% assign c = c | plus: 1 %}{% endfor %}{{ c }}", g2)? == count_str
+}
+
+test "property: fuzzed Liquid-like syntax never traps or panics" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let fuzz: str = draw_ascii_str(mut t, 48u64, "{%}-|:,.'\"()[]012a #if end\n")
+    let e: Object = Object.new()
+    let parsed: Result<Template, Error> = try { parse(fuzz)? }
+    if parsed is .Ok(tpl) {
+        let _: Result<str, Error> = try { tpl.render(e)? }
+    }
+    assert true
+}
