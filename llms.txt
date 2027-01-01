@@ -1,0 +1,27 @@
+# liquid (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) Shopify/Jekyll Liquid template engine with 47 standard filters, whitespace control, partials, and zero-copy evaluation
+
+- Version: v0.1.0
+- Package name: liquid
+- Install: `blood pkg add github:Blood-Libs/liquid@v0.1.0`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Parsers & Compilers
+- Repository: https://github.com/Blood-Libs/liquid
+- Docs: https://blood-libs.github.io/liquid/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.203 ms vs Rust 1.155 ms (5.69x Rust/Blood)
+- WASM32: Blood 0.462 ms vs Rust 2.157 ms
+- Native ELF: Blood 591.1 KiB vs Rust 2686.8 KiB (-78%)
+- Peak RSS: Blood 2196 KiB vs Rust 4104 KiB (-46%)
+
+## Modules (6 source files, 7725 LOC, 16 pub fn)
+- `ast.blood` (249 LOC, 0 pub fn, 15 pub types)
+- `eval.blood` (2010 LOC, 2 pub fn, 2 pub types)
+- `filters.blood` (1877 LOC, 4 pub fn, 0 pub types)
+- `parser.blood` (1595 LOC, 2 pub fn, 0 pub types)
+- `types.blood` (185 LOC, 0 pub fn, 6 pub types)
+- `value.blood` (1023 LOC, 8 pub fn, 5 pub types)
